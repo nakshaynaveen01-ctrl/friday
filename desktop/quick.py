@@ -17,6 +17,49 @@ KEYS = [(r"(pause|play|resume|unpause|continue|stop)( (it|this|that|the (music|s
 POLITE = re.compile(r"\b(please|pls|bro|friday|for me|right now|can you|could you|will you|just|quickly)\b", re.I)
 
 
+NTH = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4}
+VERB = r"(?:click|press|tap|hit|type|open|launch|go to|scroll|play|pause|select|choose)"
+BACK = {"go back": "Back", "go forward": "Forward", "refresh": "Reload", "reload": "Reload", "refresh the page": "Reload", "reload the page": "Reload",
+        "open a new tab": "New Tab", "new tab": "New Tab"}
+
+
+def steps(text):
+    """The whole request as ready-made steps [(what to say, what to do, does it open something)], or None if it needs thinking."""
+    out = []
+    for part in re.split(rf",?\s+(?:and then|then|and)\s+(?={VERB}\b)", text.strip(), flags=re.I):
+        step = _touch(part) or plan(part)
+        if not step:
+            return None
+        out.append((*step, bool(re.match(r"\W*(please |can you |just )*(open|launch|start|go to)\b", part, re.I))))
+    return out
+
+
+def _touch(text):
+    """Clicking and typing on what is already on the screen."""
+    t = re.sub(r"\s+", " ", POLITE.sub(" ", text.lower())).strip(" ,.!?")
+    raw = re.sub(r"^\W*((please|pls|bro|friday|just|can you|could you|will you)\W+)*", "", text, flags=re.I).strip()  # typed words stay exactly as said
+    if t in BACK:
+        return "", lambda yes=False: hands.click_named(BACK[t], yes=yes)
+    m = re.fullmatch(r"(?:press|hit)(?: the)? (enter|escape|esc|tab|space|page down|page up|down|up)(?: key| button)?", t)
+    if m:
+        return "", lambda yes=False: hands.press_keys(m[1].replace(" ", ""), yes=yes)
+    m = re.fullmatch(r"type (.+?)(?: (?:in|into|inside) (?:the |that )?(.+?)(?: (?:box|field|bar))?)?(?: and (?:press|hit) enter)?[.!?]?", raw, re.I)
+    if m:
+        enter = bool(re.search(r" and (press|hit) enter\W*$", raw, re.I))
+
+        def write(yes=False):
+            if not yes:
+                hands.type_named(m[1].strip("\"'“”"), m[2] or "")
+            if enter:
+                hands.press_keys("enter", yes=yes)
+            return "Typed it."
+        return "", write
+    m = re.fullmatch(r"(?:click|press|tap|hit|select|choose)(?: on)?(?: the| that| this)? (?:(first|second|third|fourth|1st|2nd|3rd|4th) )?(.+?)(?: (?:button|link|tab|option|icon))?", t)
+    if m and len(m[2].split()) <= 8 and m[2] not in ("it", "this", "that", "here", "there", "one", "link", "button", "video", "result"):
+        return "", lambda yes=False: hands.click_named(m[2], NTH.get(m[1], 0), yes=yes)
+    return None
+
+
 def plan(text):
     """(what to say, what to do) for a simple command, or None if it needs thinking."""
     t = re.sub(r"\s+", " ", POLITE.sub(" ", text.lower())).strip(" ,.!?")

@@ -6,19 +6,28 @@ The safety rules live here, in code, so a web page or email that tries to give F
                 Everything else (clicks, links, Enter, websites) she just does.
 """
 import base64
+import contextlib
 import ctypes
+import threading
 import difflib
 import io
 import json
 import os
 import re
 import subprocess
+import sys
 import time
 import webbrowser
 from ctypes import wintypes
 from urllib.parse import quote_plus, urlparse
 
-import uiautomation as auto
+sys.coinit_flags = 0  # before comtypes loads: screen objects are shared between Friday's threads, so every thread joins the one shared COM room
+try:
+    import comtypes  # noqa: E402
+except OSError:  # something loaded earlier (the sound library) already chose for this thread
+    sys.coinit_flags = 2
+    import comtypes  # noqa: E402
+import uiautomation as auto  # noqa: E402
 from PIL import Image
 
 u32 = ctypes.windll.user32
@@ -68,6 +77,20 @@ VK = {"enter": 13, "tab": 9, "esc": 27, "escape": 27, "space": 32, "backspace": 
       "volumeup": 175, "volumedown": 174, "volumemute": 173, "playpause": 179, "nexttrack": 176, "prevtrack": 177}
 MEDIA = {"volumeup", "volumedown", "volumemute", "playpause", "nexttrack", "prevtrack"}
 OK_WIN = {"win+d", "win+left", "win+right", "win+up", "win+down", "win+tab"}
+
+_room = threading.local()
+
+
+def _com():
+    """Join this thread to the shared COM room, once, and never leave: elements it found stay valid after it ends."""
+    if not getattr(_room, "joined", False):
+        try:
+            comtypes.CoInitializeEx(0)
+        except OSError:
+            pass  # already set up another way
+        _room.joined = True
+    return contextlib.nullcontext()
+
 
 _pid = os.getpid()
 _elements = []
@@ -232,7 +255,7 @@ def see(text_limit=2500):
     if not hwnd:
         return "No window is open."
     _guard(hwnd)
-    with auto.UIAutomationInitializerInThread():
+    with _com():
         for attempt in range(3):
             found = _scan(hwnd)
             if len([e for e in found if e["kind"] != "text"]) >= 6:
@@ -255,9 +278,12 @@ def settle(most=1.2):
     """Wait only as long as the window is still changing, instead of a fixed pause."""
     hwnd, last, end = target(), None, time.time() + most
     time.sleep(0.06)
-    with auto.UIAutomationInitializerInThread():
+    with _com():
         while hwnd and time.time() < end:
+            began = time.time()
             now = (_title(hwnd), _count(hwnd))
+            if time.time() - began > 0.25:  # a huge window: counting it again would cost more than the wait
+                return
             if now == last:
                 return
             last = now
@@ -273,19 +299,52 @@ def _count(hwnd):
         return 0
 
 
+_heavy = {"whatsapp.root.exe"}  # apps that list thousands of things scrolled out of sight
+_LEAF = {50000, 50002, 50004, 50006, 50013, 50020}
+
+
+def _visible(hwnd, iua, cache, secs=1.2):
+    """Walk down only through what is really inside the window, skipping everything scrolled away."""
+    left, top, right, bottom = _rect(hwnd)
+    everything, todo, end = iua.CreateTrueCondition(), [iua.ElementFromHandle(hwnd)], time.time() + secs
+    while todo and time.time() < end:
+        e = todo.pop()
+        kids, down = e.FindAllBuildCache(2, everything, cache), []
+        for i in range(kids.Length):
+            k = kids.GetElement(i)
+            r, kind = k.CachedBoundingRectangle, k.CachedControlType
+            empty = r.right <= r.left or r.bottom <= r.top
+            if not empty and (r.right <= left or r.left >= right or r.bottom <= top or r.top >= bottom):
+                continue
+            if kind in KINDS and not empty:
+                yield k
+            if kind not in _LEAF:
+                down.append(k)
+        todo += reversed(down)
+
+
 def _scan(hwnd):
     iua = auto.uiautomation._AutomationClient.instance().IUIAutomation
     cache = iua.CreateCacheRequest()
     for p in (30005, 30003, 30001, 30019, 30045, 30008):
         cache.AddProperty(p)
+    exe, began = _proc(hwnd)[1], time.time()
+    if exe in _heavy and not u32.IsIconic(hwnd):
+        return _read(_visible(hwnd, iua, cache), hwnd)
     kinds = iua.CreatePropertyCondition(30003, 50000)
     for k in KINDS:
         kinds = iua.CreateOrCondition(kinds, iua.CreatePropertyCondition(30003, k))
     cond = iua.CreateAndCondition(iua.CreatePropertyCondition(30022, False), kinds)
     arr = iua.ElementFromHandle(hwnd).FindAllBuildCache(4, cond, cache)
+    out = _read((arr.GetElement(i) for i in range(min(arr.Length, 900))), hwnd)
+    if time.time() - began > 0.7:
+        _heavy.add(exe)
+    return out
+
+
+def _read(elements, hwnd):
     out = []
-    for i in range(min(arr.Length, 900)):
-        e = arr.GetElement(i)
+    for e in elements:
         try:
             r, kind = e.CachedBoundingRectangle, KINDS.get(e.CachedControlType, "item")
             secret = bool(e.CachedIsPassword)
@@ -294,7 +353,8 @@ def _scan(hwnd):
             if r.right - r.left < 3 or r.bottom - r.top < 3 or not (name or kind == "edit"):
                 continue
             out.append({"name": name, "kind": kind, "x": (r.left + r.right) // 2, "y": (r.top + r.bottom) // 2,
-                        "secret": secret, "value": value, "el": e, "focus": bool(e.CachedHasKeyboardFocus), "hwnd": hwnd})
+                        "secret": secret, "value": value, "el": e, "focus": bool(e.CachedHasKeyboardFocus), "hwnd": hwnd,
+                        "box": (r.left, r.top, r.right, r.bottom)})
         except Exception:
             continue
     return out
@@ -304,7 +364,7 @@ def picture():
     """JPEG of the active window only (never the whole desktop), plus its box for turning 0-1000 positions into pixels."""
     hwnd = target()
     _guard(hwnd)
-    with auto.UIAutomationInitializerInThread():
+    with _com():
         if any(e["secret"] for e in _scan(hwnd)):
             raise Blocked("There's a password box on that screen, so I won't take a picture of it.")
     img = _window_picture(hwnd)
@@ -363,6 +423,10 @@ def _judge(label, yes, kind=""):
                 raise NeedsYes(f'Should I press "{label[:60]}"? You never mentioned it.')
 
 
+class Unsure(Exception):
+    """No single clear match on the screen: let the model look."""
+
+
 class _KI(ctypes.Structure):
     _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
 
@@ -387,9 +451,7 @@ def _input(events):
 
 def _quiet(e, text=None):
     """Press a button, or fill a box, through Windows accessibility: works behind other windows and leaves the mouse alone."""
-    import comtypes
-
-    comtypes.CoInitialize()
+    _com()
     front = u32.GetForegroundWindow()
     u32.LockSetForegroundWindow(1)  # some apps jump to the front when pressed; keep the user's window where it is
     try:
@@ -409,6 +471,10 @@ def _quiet(e, text=None):
             if p:
                 getattr(p, act)()
                 return True
+        p = c.GetPattern(auto.PatternId.LegacyIAccessiblePattern)
+        if p and p.DefaultAction:
+            p.DoDefaultAction()
+            return True
     except ValueError:
         raise
     except Exception:
@@ -421,6 +487,43 @@ def _quiet(e, text=None):
             _focus(front)
             globals()["_last_hwnd"] = keep
     return False
+
+
+def _post(hwnd, x, y, double=False):
+    """A click handed straight to the page in a browser-type window: works behind other windows, and the real mouse never moves."""
+    if u32.IsIconic(hwnd):
+        return False
+    pages = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(h, _):
+        name, r = ctypes.create_unicode_buffer(64), wintypes.RECT()
+        u32.GetClassNameW(wintypes.HWND(h), name, 64)
+        u32.GetWindowRect(wintypes.HWND(h), ctypes.byref(r))
+        if name.value == "Chrome_RenderWidgetHostHWND" and u32.IsWindowVisible(wintypes.HWND(h)) and r.left <= x < r.right and r.top <= y < r.bottom:
+            pages.append((h, r.left, r.top))
+        return True
+
+    u32.EnumChildWindows(wintypes.HWND(hwnd), each, 0)
+    if not pages:
+        return False
+    h, left, top = pages[-1]
+    front, keep = u32.GetForegroundWindow(), _last_hwnd
+    u32.LockSetForegroundWindow(1)
+    spot = wintypes.LPARAM((int(y - top) & 0xFFFF) << 16 | (int(x - left) & 0xFFFF))
+    h = wintypes.HWND(h)
+    u32.PostMessageW(h, 0x200, wintypes.WPARAM(0), spot)
+    for down in (0x201, 0x203)[:2 if double else 1]:
+        u32.PostMessageW(h, down, wintypes.WPARAM(1), spot)
+        u32.PostMessageW(h, 0x202, wintypes.WPARAM(0), spot)
+    for _ in range(12 if front and front != hwnd else 0):  # pages like to come forward when clicked: put the user's window back
+        time.sleep(0.015)
+        if u32.GetForegroundWindow() == hwnd:
+            _focus(front)
+            globals()["_last_hwnd"] = keep
+            break
+    u32.LockSetForegroundWindow(2)
+    return True
 
 
 def _owns(hwnd, x, y):
@@ -461,7 +564,7 @@ def _element(i, quiet=False):
         return e
     if not _focus(e["hwnd"]):
         raise ValueError("Windows wouldn't bring that window to the front.")
-    with auto.UIAutomationInitializerInThread():  # is it still there? pages move, and something may cover it
+    with _com():  # is it still there? pages move, and something may cover it
         c, names = auto.ControlFromPoint(e["x"], e["y"]), []
         while c and len(names) < 6:
             names.append((c.Name or "").strip().replace("\n", " "))
@@ -474,22 +577,89 @@ def _element(i, quiet=False):
 def click(element, double=False, right=False, yes=False):
     e = _element(element, quiet=True)
     _judge(e["name"], yes, e["kind"])
-    if not double and not right and _quiet(e):
+    if not double and not right and _quiet(e) or not right and _post(e["hwnd"], e["x"], e["y"], double):
         return f'Pressed "{e["name"][:60]}".'
     e = _element(element)
     _press_mouse(e["x"], e["y"], e["hwnd"], double, right)
     return f'Clicked "{e["name"][:60]}".'
 
 
+def _plainly(text):
+    return re.sub(r"[^\w]+", " ", text.lower()).strip()
+
+
+def _called(want, found):
+    names = [_plainly(e["name"]) for e in found]
+    hits = [i for i, n in enumerate(names) if n == want]
+    if not hits and len(want) > 2:
+        hits = [i for i, n in enumerate(names) if n.startswith(want + " ")] or [i for i, n in enumerate(names) if f" {want} " in f" {n} "]
+    if not hits and len(want) > 4:
+        hits = [i for i, n in enumerate(names) if difflib.SequenceMatcher(None, want, n).ratio() >= 0.85]
+    one = []  # a button and the row around it are the same thing: keep the inner one
+    for i in sorted(hits, key=lambda i: (found[i]["box"][2] - found[i]["box"][0]) * (found[i]["box"][3] - found[i]["box"][1])):
+        l, t, r, b = found[i]["box"]
+        if not any(l <= found[j]["x"] <= r and t <= found[j]["y"] <= b for j in one):
+            one.append(i)
+    return sorted(one)
+
+
+def click_named(want, nth=0, yes=False):
+    """Press the one thing on screen called this, without asking a model. Unsure if there isn't exactly one clear match."""
+    global _elements
+    _hands_off(mouse=False)
+    hwnd, want = target(), _plainly(want)
+    _guard(hwnd)
+    end = time.time() + 2.5
+    while True:
+        with _com():
+            everything = [e for e in _scan(hwnd) if e["name"]]
+        found = [e for e in everything if e["kind"] not in ("text", "document", "edit")]
+        one = _called(want, found)
+        if not one:  # a label that is only text on the page, but can still be clicked
+            plain = [i for i, e in enumerate(everything) if e["kind"] == "text" and _plainly(e["name"]) == want]
+            if len(plain) == 1:
+                found, one = everything, plain
+        if one or len(found) >= 8 or time.time() > end:
+            break
+        time.sleep(0.2)  # only the title bar so far: the page is still coming
+    if not one or (len(one) > 1 and not nth) or nth > len(one):
+        raise Unsure(want)
+    _elements = found
+    return click(one[max(nth, 1) - 1], yes=yes)
+
+
+def type_named(text, box="", yes=False):
+    """Fill the box called this, or the only one there is."""
+    global _elements
+    _hands_off(mouse=False)
+    hwnd, want = target(), _plainly(box)
+    _guard(hwnd)
+    with _com():
+        found = [e for e in _scan(hwnd) if e["kind"] == "edit" and not ADDRESS_BAR.search(e["name"])]
+    hits = [i for i, e in enumerate(found) if f" {want} " in f" {_plainly(e['name'])} "] if want else \
+        [i for i, e in enumerate(found) if e["focus"]] or list(range(len(found)))
+    if len(hits) != 1:
+        raise Unsure(box or "text box")
+    _elements = found
+    return type_text(text, hits[0])
+
+
 def click_at(x, y, what, yes=False):
     """For things with no readable label: x and y are 0-1000 across the last picture."""
-    _hands_off()
+    _hands_off(mouse=False)
     hwnd = target()
     _guard(hwnd)
-    _focus(hwnd)
     l, t, r, b = _rect(hwnd)
     px, py = l + (r - l) * min(max(x, 0), 1000) / 1000, t + (b - t) * min(max(y, 0), 1000) / 1000
-    with auto.UIAutomationInitializerInThread():
+    with _com():
+        here = [e for e in _scan(hwnd) if e["box"][0] <= px < e["box"][2] and e["box"][1] <= py < e["box"][3] and e["kind"] != "document"]
+    here.sort(key=lambda e: (e["box"][2] - e["box"][0]) * (e["box"][3] - e["box"][1]))
+    _judge(" ".join(e["name"][:80] for e in here[:3]) + f" {what}", yes)
+    if _post(hwnd, px, py):
+        return f"Clicked {what}."
+    _hands_off()
+    _focus(hwnd)
+    with _com():
         c = auto.ControlFromPoint(int(px), int(py))
         real = []
         while c and len(real) < 4:  # an icon inside a button: the button's own name counts too
@@ -524,7 +694,7 @@ def type_text(text, element=None, clear=False):
     _guard(hwnd)
     if not _focus(hwnd):
         raise ValueError("Windows wouldn't bring that window to the front.")
-    with auto.UIAutomationInitializerInThread():
+    with _com():
         f = auto.GetFocusedControl()
         name = (f.Name or "") if f else ""
         if f and (getattr(f, "IsPassword", False) or SECRET_FIELD.search(name)):
@@ -583,7 +753,7 @@ def press_keys(keys, times=1, yes=False):
         if "delete" in parts:
             raise Blocked("I don't delete things. That one is yours.")
         if "enter" in parts and not yes:
-            with auto.UIAutomationInitializerInThread():
+            with _com():
                 f = auto.GetFocusedControl()
                 name = (f.Name or "") if f else ""
             said = (_task or {}).get("said", "")
@@ -644,22 +814,27 @@ def open_app(name):
     found = find_app(name)
     if not found:
         return f"There's no app called {name} in the Start menu. If it's a website, use open_url."
-    if re.search(r"uninstall|powershell|command prompt|terminal|registry|\bclaude\b", found, re.I):
+    if re.search(r"uninstall|powershell|command prompt|terminal|registry", found, re.I):
         raise Blocked(f"I don't open {found}. Please open it yourself.")
     open_already = _best_window(found)
     if open_already:
         _focus(open_already[0])
         return f"{found} was already open, so I brought it to the front."
-    before = u32.GetForegroundWindow()
+    before, had = u32.GetForegroundWindow(), {w[0] for w in windows()}
     subprocess.Popen(["explorer.exe", "shell:AppsFolder\\" + _apps[found]])
-    _wait_new(before)
+    _wait_new(before, had=had)
     return f"Opened {found}."
 
 
-def _wait_new(before, secs=7):
+def _wait_new(before, secs=7, had=None):
     end = time.time() + secs
     while time.time() < end and u32.GetForegroundWindow() in (before, 0, None):
         time.sleep(0.05)
+        new = [w[0] for w in windows() if w[0] not in had] if had is not None else []
+        if new:  # it opened behind: bring it up instead of waiting for it to do so
+            time.sleep(0.15)
+            _focus(new[0])
+            break
     note_foreground()
 
 

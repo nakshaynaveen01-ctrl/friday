@@ -1,20 +1,25 @@
-"""Friday's own invisible browser, so web work never opens a window or touches the mouse.
+"""Friday's own browser, so web work never takes over the screen or touches the mouse.
 
-It is a second, headless Edge with its own profile (memory/desktop/web): it has none of the user's sign-ins unless the user signs in there
+It is a second Edge, parked off the screen until the user says "show me", with its own profile (memory/desktop/web): it has none of the user's sign-ins unless the user signs in there
 themselves. The same safety rules as on the screen apply (hands._judge, SECRET_FIELD, NeedsYes, Blocked)."""
+import ctypes
 import ipaddress
 import json
+import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import webbrowser
+from ctypes import wintypes
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
 
 import httpx
 import websocket
 
+import hands
 from common import DATA, log
 from hands import CODE, KNOWN_HOSTS, SECRET_FIELD, Blocked, NeedsYes, _judge
 
@@ -43,10 +48,126 @@ SNAP = r"""(() => {
 })()"""
 
 
+AWAY = -20000
+
+
+class Browser:
+    """One Edge for all of Friday's web work. Its windows are real but parked far off the screen, so they can be brought over when the user wants to see."""
+
+    def __init__(self):
+        self.proc, self.port, self.lock, self.tidied = None, None, threading.Lock(), False
+
+    def _windows(self):
+        out = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def each(h, _):
+            if self.proc and hands._proc(h)[0] == self.proc.pid and hands.u32.IsWindowVisible(wintypes.HWND(h)):
+                name = ctypes.create_unicode_buffer(64)
+                hands.u32.GetClassNameW(wintypes.HWND(h), name, 64)
+                if name.value == "Chrome_WidgetWin_1":
+                    out.append(h)
+            return True
+
+        hands.u32.EnumWindows(each, 0)
+        return out
+
+    def window(self):
+        """(address to control it, window handle) of a fresh hidden window. The keyboard goes straight back to whatever the user was in."""
+        with self.lock:
+            front, over = hands.u32.GetForegroundWindow(), threading.Event()
+
+            def watch():
+                while not over.wait(0.01):
+                    h = hands.u32.GetForegroundWindow()
+                    if h and h != front and h in self._windows():
+                        keep = hands._last_hwnd
+                        hands._focus(front)
+                        hands._last_hwnd = keep
+
+            threading.Thread(target=watch, daemon=True).start()
+            try:
+                return self._window()
+            finally:
+                time.sleep(0.3)
+                over.set()
+
+    def _window(self):
+        if not EDGE:
+            raise ValueError("I can't find Edge for my background browser.")
+        if self.proc and self.proc.poll() is None:
+            had = set(self._windows())
+            main = httpx.get(f"http://127.0.0.1:{self.port}/json/version", timeout=3).json()["webSocketDebuggerUrl"]
+            ws = websocket.create_connection(main, timeout=15, suppress_origin=True)
+            ws.send(json.dumps({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank", "newWindow": True, "background": True,
+                                                                                  "left": AWAY, "top": AWAY, "width": 1280, "height": 900}}))
+            while (m := json.loads(ws.recv())).get("id") != 1:
+                pass
+            ws.close()
+            address = f"ws://127.0.0.1:{self.port}/devtools/page/{m['result']['targetId']}"
+        else:
+            had = set()
+            if not self.tidied:
+                self.tidied = True
+                tidy()
+            PROFILE.mkdir(exist_ok=True)
+            file = PROFILE / "DevToolsActivePort"
+            file.unlink(missing_ok=True)
+            quietly = subprocess.STARTUPINFO()
+            quietly.dwFlags, quietly.wShowWindow = 1, 4  # shown without being made active
+            self.proc = subprocess.Popen([str(EDGE), "--remote-debugging-port=0", f"--user-data-dir={PROFILE}", "--no-first-run", "--no-default-browser-check",
+                                          "--hide-crash-restore-bubble", "--mute-audio", f"--window-position={AWAY},{AWAY}", "--window-size=1280,900",
+                                          "--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows",
+                                          "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "about:blank"],
+                                         startupinfo=quietly, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(100):
+                time.sleep(0.1)
+                try:
+                    self.port = file.read_text().split("\n")[0]
+                    page = next(t for t in httpx.get(f"http://127.0.0.1:{self.port}/json/list", timeout=2).json() if t["type"] == "page")
+                    break
+                except (OSError, StopIteration, httpx.HTTPError, ValueError):
+                    continue
+            else:
+                raise ValueError("My background browser didn't start.")
+            address = page["webSocketDebuggerUrl"]
+        for _ in range(60):
+            new = [h for h in self._windows() if h not in had]
+            if new:
+                park(new[0])
+                return address, new[0]
+            time.sleep(0.05)
+        raise ValueError("My background browser didn't open a window.")
+
+    def close(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc = None
+
+
+def tidy():
+    """End a background browser left over from a Friday that was closed the hard way; it would keep the profile locked. Only ever this one profile."""
+    subprocess.run(["powershell", "-NoProfile", "-Command", "Get-CimInstance Win32_Process -Filter \"name='msedge.exe'\" | Where-Object { $_.CommandLine -and "
+                    "$_.CommandLine.Contains($env:FRIDAY_WEB) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                   env={**os.environ, "FRIDAY_WEB": f"--user-data-dir={PROFILE}"}, capture_output=True, creationflags=0x08000000, timeout=30)
+
+
+def park(hwnd):
+    """Off the screen, off the taskbar and out of Alt+Tab, but still drawn, so pages keep working."""
+    u, h = hands.u32, wintypes.HWND(hwnd)
+    u.ShowWindow(h, 0)
+    u.SetWindowLongW(h, -20, (u.GetWindowLongW(h, -20) | 0x80) & ~0x40000)
+    u.SetWindowPos(h, None, AWAY, AWAY, 0, 0, 0x1 | 0x4 | 0x10 | 0x20)
+    u.ShowWindow(h, 8)
+
+
+BROWSER = Browser()
+
+
 class Web:
     def __init__(self):
-        self.ws, self.n, self.proc, self.items, self.seen_links, self.said = None, 0, None, [], set(), ""
-        self.http, self.exa = httpx.Client(timeout=12), ""
+        self.ws, self.n, self.hwnd, self.items, self.seen_links, self.said, self.on_show = None, 0, 0, [], set(), "", False
+        self.http, self.exa, self.talk = httpx.Client(timeout=12), "", threading.RLock()
 
     # ---- plumbing ----
     def _start(self):
@@ -56,56 +177,40 @@ class Web:
                 return
             except Exception:
                 self.close()
-        if not EDGE:
-            raise ValueError("I can't find Edge for my background browser.")
-        PROFILE.mkdir(exist_ok=True)
-        port_file = PROFILE / "DevToolsActivePort"
-        port_file.unlink(missing_ok=True)
-        self.proc = subprocess.Popen([str(EDGE), "--headless=new", "--remote-debugging-port=0", f"--user-data-dir={PROFILE}", "--no-first-run", "--mute-audio",
-                                      "--disable-gpu", "--window-size=1280,900", "about:blank"], creationflags=0x08000000,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(60):
-            time.sleep(0.1)
-            try:
-                port = port_file.read_text().split("\n")[0]
-                page = next(t for t in httpx.get(f"http://127.0.0.1:{port}/json/list", timeout=2).json() if t["type"] == "page")
-                break
-            except (OSError, StopIteration, httpx.HTTPError, ValueError):
-                continue
-        else:
-            raise ValueError("My background browser didn't start.")
-        self.ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=25, suppress_origin=True)
+        address, self.hwnd = BROWSER.window()
+        self.on_show = False
+        self.ws = websocket.create_connection(address, timeout=25, suppress_origin=True)
         self._cmd("Page.enable")
         self._cmd("Browser.setDownloadBehavior", behavior="deny")
         # links that would open a new window stay in this one
         self._cmd("Page.addScriptToEvaluateOnNewDocument", source="window.open = u => { if (u) location.href = u; return null; };")
 
     def _cmd(self, method, **params):
-        self.n += 1
-        mine = self.n
-        self.ws.send(json.dumps({"id": mine, "method": method, "params": params}))
-        while True:
-            m = json.loads(self.ws.recv())
-            if m.get("method") == "Page.javascriptDialogOpening":  # "are you sure?" boxes are never accepted unseen
-                self.n += 1
-                self.ws.send(json.dumps({"id": self.n, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}}))
-            if m.get("id") == mine:
-                if "error" in m:
-                    raise ValueError(m["error"].get("message", "browser error")[:150])
-                return m["result"]
+        with self.talk:  # the job and "show me" may speak to the page at the same time
+            self.n += 1
+            mine = self.n
+            self.ws.send(json.dumps({"id": mine, "method": method, "params": params}))
+            while True:
+                m = json.loads(self.ws.recv())
+                if m.get("method") == "Page.javascriptDialogOpening":  # "are you sure?" boxes are never accepted unseen
+                    self.n += 1
+                    self.ws.send(json.dumps({"id": self.n, "method": "Page.handleJavaScriptDialog", "params": {"accept": False}}))
+                if m.get("id") == mine:
+                    if "error" in m:
+                        raise ValueError(m["error"].get("message", "browser error")[:150])
+                    return m["result"]
 
     def _js(self, code):
         return self._cmd("Runtime.evaluate", expression=code, returnByValue=True, awaitPromise=True).get("result", {}).get("value")
 
     def close(self):
         try:
-            self.ws and self.ws.close()
+            if self.ws:
+                self._cmd("Page.close")
+                self.ws.close()
         except Exception:
             pass
-        self.ws = None
-        if self.proc:
-            self.proc.terminate()
-            self.proc = None
+        self.ws, self.hwnd, self.on_show = None, 0, False
 
     def _settle(self, most=8.0):
         end, last = time.time() + most, None
@@ -249,14 +354,34 @@ class Web:
         webbrowser.open(url)
         return "Opened that page in the user's browser."
 
+    def show_window(self, url=None):
+        """Bring this very window over to the user, exactly as it is (or with the finished work in it)."""
+        self._start()
+        if url:
+            self._cmd("Page.navigate", url=url)
+        u, h = hands.u32, wintypes.HWND(self.hwnd)
+        sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        w, t = min(1320, sw - 80), min(900, sh - 110)
+        u.ShowWindow(h, 0)
+        u.SetWindowLongW(h, -20, (u.GetWindowLongW(h, -20) & ~0x80) | 0x40000)
+        u.SetWindowPos(h, None, (sw - w) // 2, max((sh - 50 - t) // 2, 10), w, t, 0x4 | 0x10 | 0x20)
+        u.ShowWindow(h, 5)
+        hands._focus(self.hwnd)
+        self.on_show = True
+
+    def hide(self):
+        if self.hwnd:
+            park(self.hwnd)
+        self.on_show = False
+
     def sign_in(self):
-        """Open the background profile as a normal window, so the user can sign in to sites by hand."""
-        self.close()
-        time.sleep(1)
-        subprocess.Popen([str(EDGE), f"--user-data-dir={PROFILE}", "--no-first-run", "https://www.google.com"])
+        """Show the background browser, so the user can sign in to sites by hand. Friday never types there."""
+        self._start()
+        self.show_window("https://www.google.com")
 
     def forget(self):
         self.close()
+        BROWSER.close()
         time.sleep(1)
         shutil.rmtree(PROFILE, ignore_errors=True)
         log.info("background browser cleared")

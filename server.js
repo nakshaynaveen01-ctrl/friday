@@ -260,7 +260,7 @@ async function saveMemories(reply) {
 
 const DO_TAG = /\[\[DO:\s*([\s\S]+?)\]\]/g;
 
-async function chat({ messages = [], summary = '', fast = false }) {
+async function chat({ messages = [], summary = '', fast = false, readOnly = false }) {
   const turn = Symbol(); // a message prepared in this turn can only be sent in a later one
   const history = messages
     // Empty turns (e.g. a voice note that failed to transcribe) make Gemini reject the whole request.
@@ -271,7 +271,9 @@ async function chat({ messages = [], summary = '', fast = false }) {
   let { text, model } = await llm(messagesOut, fast);
 
   // Mail and calendar: run what Friday asked for, then let her answer with the result.
-  const commands = COMPOSIO_KEY ? [...text.matchAll(DO_TAG)].map((m) => m[1].trim()).slice(0, 2) : [];
+  // Friday's background jobs may look, never act: a page they read must not be able to send or save anything.
+  const commands = (COMPOSIO_KEY ? [...text.matchAll(DO_TAG)].map((m) => m[1].trim()).slice(0, 2) : [])
+    .filter((c) => !readOnly || /^(briefing|inbox|mail|calendar|search|weather|news|gdrive|doc|youtube|recall)\b/i.test(c));
   text = text.replace(DO_TAG, '').trim();
   if (commands.length) {
     const lastUser = [...history].reverse().find((m) => m.role === 'user')?.content || '';
@@ -295,7 +297,7 @@ async function chat({ messages = [], summary = '', fast = false }) {
       if (!text) text = "I couldn't check that just now, Pookie. Ask me again in a minute.";
     }
   }
-  const { reply, saved } = await saveMemories(text);
+  const { reply, saved } = readOnly ? { reply: text.replace(/\[\[[^\]]*\]\]/g, '').trim(), saved: [] } : await saveMemories(text);
   return { reply, saved, model };
 }
 

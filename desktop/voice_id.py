@@ -16,7 +16,7 @@ MODEL = DATA / "voxceleb_resnet34_LM.onnx"
 PRINT = DATA / "owner.npy"
 URL = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx"
 SHA256 = "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068"
-THRESHOLD = 0.3
+THRESHOLD, SHORT, LONG = 0.5, 0.35, 2.6  # a full sentence must match well; a word or two (with the pause after it) gives less to go on
 MIN_SECONDS = 0.8  # "yes" and "stop" are too short to judge
 LINES = [
     "Hey Friday, what's the weather like today?",
@@ -96,4 +96,4 @@ def is_owner(audio):
         return True
     s = float(embed(audio) @ np.load(PRINT))
     log.info("voice score %.2f", s)
-    return s >= THRESHOLD
+    return s >= (THRESHOLD if len(audio) > LONG * SR else SHORT)

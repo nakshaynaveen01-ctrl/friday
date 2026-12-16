@@ -1,12 +1,42 @@
 """Friday's floating orb: say "Hey Friday" to start talking and "stop" to end, or click it. Start it with pythonw bubble.py"""
 import ctypes
+import faulthandler
+import os
 import queue
 import random
+import re
 import socket
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+
+from common import DATA, SETTINGS, log, save_settings
+
+
+def guard():
+    """Keeps Friday alive: opens her, and opens her again if she crashes. Closing her from the menu ends this too."""
+    falls = []
+    while True:
+        began = time.time()
+        code = subprocess.call([sys.executable, os.path.abspath(__file__), "--orb"], cwd=os.path.dirname(os.path.abspath(__file__)))
+        if code == 0:
+            return
+        falls = [t for t in falls if time.time() - t < 600] + [time.time()]
+        log.warning("the orb stopped by itself (%s) after %d s", hex(code & 0xFFFFFFFF), time.time() - began)
+        if code not in (-1, 1, 15, 0xFFFFFFFF):  # those mean somebody ended the process on purpose
+            import notes
+            notes.write("crash", f"code {hex(code & 0xFFFFFFFF)} after {time.time() - began:.0f} seconds; see memory/desktop/crash.log")
+        if len(falls) > 5:
+            log.warning("it keeps crashing, so I'm leaving it closed")
+            return
+        time.sleep(2)
+
+
+if __name__ == "__main__" and "--orb" not in sys.argv:  # the guard stays tiny: none of the heavy parts are loaded
+    guard()
+    sys.exit(0)
 
 ctypes.windll.shcore.SetProcessDpiAwareness(2)  # real pixels, so clicks land where the screen says
 
@@ -15,12 +45,14 @@ import numpy as np  # noqa: E402
 import hands  # noqa: E402
 import quick  # noqa: E402
 import voice_id  # noqa: E402
+import web  # noqa: E402
 from agent import Agent  # noqa: E402
 from blob import BANDS, COLORS, SIZE, Blob  # noqa: E402
 from captions import Captions, Layer  # noqa: E402
-from common import SETTINGS, log, save_settings  # noqa: E402
-from voice import CANCEL, NO, STOP, YES, Ears, Mouth, learn  # noqa: E402
+from jobs import START, Jobs  # noqa: E402
+from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops  # noqa: E402
 
+LEARN_ME = re.compile(r"\b(learn|remember|recogni[sz]e|save|only listen to|only obey) (only )?my voice\b|\bonly (listen to|obey) me\b", re.I)
 GREETINGS = ["Yes, Pookie?", "I'm up.", "Here, Pookie.", "Listening."]
 FILLERS = ["One sec.", "Let me check.", "On it."]
 
@@ -43,9 +75,10 @@ class App:
             self.root.bind(event, do)
         self.captions = Captions(self.root, self._button, self._typed)
         self.captions.place(x, y, SIZE, sh)
-        self.tick_n, self.moved, self.hidden = 0, False, False
+        self.tick_n, self.moved, self.hidden, self.full = 0, False, False, False
         self.mouth = Mouth(self._spoken, GREETINGS + FILLERS)
         self.agent, self.ears = Agent(self), Ears(self)
+        self.jobs, self.later = Jobs(self, self._worker), []
         self.mouth.hold = lambda: self.ears.talking
         self.ears.start()
         threading.Thread(target=hands.load_apps, daemon=True).start()
@@ -79,20 +112,36 @@ class App:
         self.note("Listening", 12)
         self.mouth.say(random.choice(GREETINGS))
 
-    def heard(self, text, woke=True):
-        if STOP.match(text) or CANCEL.match(text):
+    def heard(self, text, woke=True, sure=True):
+        if stops(text) or CANCEL.match(text):
             if self.pending:
                 self.pending["done"].set()
             self.mouth.stop()
             self.agent.stop()
+            self.agent.extra.clear()
+            self.agent.handed = False
             self.ui.put(self.captions.clear)
-            if STOP.match(text):
+            if stops(text):
                 self.ears.sleep()
-                self.note("Okay, sleeping. Say “Hey Friday” to wake me.", 3)
-        elif self.pending:
-            if NO.match(text) or YES.match(text):
-                self.pending["yes"] = not NO.match(text)
-                self.pending["done"].set()
+                self.state = "idle"
+                if not self.full:
+                    self.note("Sleeping. Say “Hey Friday” or click me.", 3)
+        elif LEARN_ME.search(text) and not self.agent.busy:
+            self.mouth.stop()
+            threading.Thread(target=self._learn, daemon=True).start()
+        elif self.pending and (NO.match(text) or YES.match(text)):
+            self.pending["yes"] = not NO.match(text)
+            self.pending["done"].set()
+        elif self.pending and not self.pending.get("job"):
+            pass
+        elif (about_job := self.jobs.said(text)) is not None:  # "show me", "hide it", "how's it going"
+            self.mouth.stop()
+            self.ui.put(self.captions.clear)
+            if about_job:
+                self.mouth.say(about_job)
+        elif START.search(text) and len(text.split()) > 4 and not self.agent.busy:
+            self.mouth.stop()
+            self.mouth.say(self.start_job(text))
         elif self.agent.busy:
             self.agent.extra.append(text)
             self.note(f"“{text[:60]}”")
@@ -102,28 +151,62 @@ class App:
             self.state = "thinking"
             self.ui.put(self.captions.clear)  # also takes any old yes/no away
             self.note(f"“{text[:60]}”")
-            threading.Thread(target=self._do, args=(text,), daemon=True).start()
+            threading.Thread(target=self._do, args=(text, sure), daemon=True).start()
 
-    def _do(self, text):
-        simple = quick.plan(text)
-        if not simple:
-            return self.agent.run(text)
-        say, act = simple
-        began = time.time()
-        if say:
-            self.mouth.say(say)
+    def _do(self, text, sure=True):
+        plan = None if self.pending or self.agent.handed else quick.steps(text)
+        if not plan:
+            return self.agent.run(text, sure=sure)
+        began, did, last = time.time(), [], ""
+        self.agent.stop_flag = False
         try:
             hands.begin(text)
-            if act:
-                act()
+            for n, (say, act, opens) in enumerate(plan):
+                if self.agent.stop_flag:
+                    return
+                if say and (len(plan) == 1 or not act):
+                    self.mouth.say(say)
+                if act:
+                    load = time.time() + (5 if n and plan[n - 1][2] else 0)
+                    try:
+                        while True:
+                            try:
+                                out = act()
+                                break
+                            except hands.Unsure:  # the page that was just opened may still be loading
+                                if time.time() > load:
+                                    raise
+                                time.sleep(0.2)
+                                hands.adopt(True)
+                    except hands.NeedsYes as q:
+                        if not self.confirm(str(q)):
+                            self.mouth.say("Okay, left it.")
+                            return
+                        out = act(yes=True)
+                    last = str(out or "")
+                    if n < len(plan) - 1:
+                        hands.adopt(opens)
+                        hands.settle()
+                        hands.adopt(opens)
+                did.append(last or say)
+            if not plan[-1][0]:
+                self.mouth.say(random.choice(("Done.", "There.", "Okay, done.", "Yep, done.")))
+            log.info("quick command took %.1f s", time.time() - began)
+        except hands.Unsure:  # no single clear match: the model looks at the screen
+            hands.finish()
+            log.info("quick command handed on after %.1f s", time.time() - began)
+            done, did = did, []  # the agent remembers the whole request itself
+            self.agent.run(text, done)
         except Exception as e:
-            self.mouth.say(str(e)[:150] if isinstance(e, (hands.Blocked, ValueError)) else "That didn't work, Pookie.")
+            log.info("quick command failed: %s", type(e).__name__)
+            self.mouth.say(str(e)[:150] if isinstance(e, (hands.Blocked, ValueError)) else "You're using the mouse, so I stopped." if isinstance(e, hands.Busy)
+                           else "That didn't work, Pookie.")
         finally:
             hands.finish()
             self.agent.busy = False
-            self.agent.remember(text, say or "Done.")
+            if did:
+                self.agent.remember(text, " ".join(did) or "Done.")
             self.note("", 2)
-            log.info("quick command took %.1f s", time.time() - began)
 
     def step(self, label):
         self.state = "working"
@@ -136,11 +219,63 @@ class App:
         self.mouth.say(text)
         self.ears.barge.keep()
 
+    # ---- background jobs ----
+    def _worker(self, job, jobs):
+        a = Agent(_JobApp(job, jobs), job)
+        a.memory = self.agent.memory
+        return a
+
+    def start_job(self, goal):
+        problem = self.jobs.start(goal)
+        if not problem:
+            self.agent.remember(goal, "(started as a background job)")
+            log.info("job started")
+        return problem or random.choice(("On it. Say show me whenever you want to look.", "I'll get on with it quietly. Say show me when you want to see.", "Leave it with me."))
+
+    def _notice(self, text, secs=10):
+        """A quiet line beside the orb; during a film it waits until the film is over."""
+        if self.full:
+            self.later.append(text)
+        else:
+            self.note(text, secs)
+
+    def job_done(self, job):
+        self.agent.history = (self.agent.history + [{"role": "assistant", "content": f"(Background job finished: {job.name})\n{job.result[:2500]}"}])[-12:]
+        self._notice("Finished. Say “show me”." if job.state == "done" else "Got stuck on that job. Say “show me”.")
+
+    def job_asks(self, job):
+        """A step that goes out to someone needs Pookie's yes. No answer means the job simply waits."""
+        def run():
+            end = time.time() + 600
+            while (self.pending or self.agent.busy or self.mouth.speaking or self.full) and time.time() < end:
+                time.sleep(0.3)
+            if not job.question or self.pending or self.full:
+                return
+            p = self.pending = {"done": threading.Event(), "yes": None, "job": job}
+            if self.ears.open:
+                self.mouth.say(f"About that job. {job.question}")
+            else:
+                self.show(f"About that job. {job.question}", "say yes or no", 30)
+            self.ui.put(lambda: setattr(self.captions, "ask", True))
+            p["done"].wait(30)
+            self.pending = None
+            self.ui.put(self.captions.clear)
+            if p["yes"] is not None:
+                self.jobs.answer(job, p["yes"])
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def quiet(self):
+        """That wasn't meant for her: no words, no voice."""
+        self.ui.put(self.captions.clear)
+
     def copy(self, text):
         self.ui.put(lambda: (self.root.clipboard_clear(), self.root.clipboard_append(text)))
 
     def filler(self):
-        self.mouth.say(random.choice(FILLERS))
+        if time.time() - getattr(self, "filled", 0) > 5 and not self.mouth.speaking:
+            self.filled = time.time()
+            self.mouth.say(random.choice(FILLERS))
 
     def confirm(self, question):
         p = self.pending = {"done": threading.Event(), "yes": False}
@@ -183,8 +318,8 @@ class App:
             SETTINGS["x"], SETTINGS["y"] = self.root.winfo_x(), self.root.winfo_y()
             save_settings()
             self._place()
-        elif self.agent.busy or self.mouth.speaking:  # a click while she's working or talking means stop
-            self.heard("cancel")
+        elif self.ears.open or self.ears.listen_now or self.agent.busy or self.mouth.speaking:  # awake: a click sends her to sleep
+            self.heard("stop")
         else:
             self.ears.listen_now = True
             self.captions.type_here()
@@ -199,6 +334,10 @@ class App:
         if voice_id.active():
             m.add_command(label="Forget my voice", command=voice_id.forget)
         m.add_command(label="Forget what you learned", command=self.agent.memory.forget)
+        if self.jobs.all:
+            m.add_command(label="Show me your work", command=lambda: self.heard("show me"))
+        if self.jobs.running():
+            m.add_command(label="Drop the background work", command=lambda: self.heard("drop the job"))
         m.add_command(label="Sign in to sites for background work", command=lambda: threading.Thread(target=self.agent.web.sign_in, daemon=True).start())
         m.add_separator()
         m.add_command(label="Close Friday", command=self.root.destroy)
@@ -233,7 +372,18 @@ class App:
         self.tick_n += 1
         if self.tick_n % 12 == 0:
             hands.note_foreground()
-            hide = hands.fullscreen() and s in ("idle", "off") and not self.captions.shown  # stay out of films and games
+            full = hands.fullscreen()
+            if full and not self.full:  # a film or game just took over the screen: stop talking, go to sleep and disappear
+                self.full = True
+                if self.ears.open or self.ears.listen_now or self.agent.busy or self.mouth.speaking or self.captions.shown:
+                    self.heard("stop")
+                s = self.state
+                self.captions.clear()
+            if self.full and not full and self.later:
+                self.note(self.later.pop(), 10)
+                self.later.clear()
+            self.full = self.ears.strict = full
+            hide = full and s in ("idle", "off") and not self.captions.shown  # only "Hey Friday" brings her back during it
             if hide != self.hidden:
                 self.hidden = hide
                 if hide:
@@ -243,7 +393,21 @@ class App:
         self.root.after(24 if s not in ("idle", "off") or self.blob.life > 0.02 or self.captions.shown else 200 if self.hidden else 36, self._tick)
 
 
+class _JobApp:
+    """What a background job sees of the app: no voice, no captions; a question goes through the job."""
+
+    def __init__(self, job, jobs):
+        self.job, self.jobs = job, jobs
+
+    def confirm(self, question):
+        return self.jobs.ask(self.job, question)
+
+    def __getattr__(self, _name):
+        return lambda *a, **k: None
+
+
 if __name__ == "__main__":
+    faulthandler.enable(open(DATA / "crash.log", "a", encoding="utf-8"))  # says where, if it ever happens again
     one = socket.socket()
     try:
         one.bind(("127.0.0.1", 43219))  # only one bubble at a time
@@ -252,7 +416,9 @@ if __name__ == "__main__":
     try:
         app = App()
         app.root.mainloop()
-        app.agent.web.close()
+        app.jobs.drop()
+        web.BROWSER.close()
+        os._exit(0)  # closed on purpose: the guard must not open her again
     except Exception:
         log.exception("bubble crashed")
         raise
