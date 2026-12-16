@@ -2,3 +2,5 @@
 memory/
 node_modules/
 bin/
+desktop/.venv/
+desktop/__pycache__/

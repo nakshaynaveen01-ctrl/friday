@@ -24,7 +24,11 @@ if (-not (Answers 'http://localhost:4321/')) {
   for ($i = 0; $i -lt 10 -and -not (Answers 'http://localhost:4321/'); $i++) { Start-Sleep 2 }
 }
 
-# 3. The old temporary link is no longer used
+# 3. The floating bubble ("Wake up, Friday"). It closes itself if one is already open.
+$py = "$dir\desktop\.venv\Scripts\pythonw.exe"
+if (Test-Path $py) { Start-Process $py -ArgumentList 'bubble.py' -WorkingDirectory "$dir\desktop" }
+
+# 4. The old temporary link is no longer used
 Get-Process cloudflared -ErrorAction SilentlyContinue | Stop-Process -Force
 
 $link = 'https://nakshay.tail727f7e.ts.net'
