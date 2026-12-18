@@ -19,7 +19,7 @@ SHOW = re.compile(_LEAD + r"(show (it to )?me( now)?( (it|that|this|the (job|wor
 HIDE = re.compile(_LEAD + r"(hide( it| that| yourself)?|put it away|(go )?back to work|keep working|(go )?back (in|to|into) the background)\W*(please|friday)?\W*$", re.I)
 ASK = re.compile(_LEAD + r"(how('s| is| are) (it|the jobs?|that|your work|the work) (going|coming( along)?)|what are you (doing|working on)"
                  r"|(are you|is it|is that|is the job) (done|ready|finished)( yet)?|any (progress|updates?)|how far are you)\W*$", re.I)
-DROP = re.compile(r"\b(stop|cancel|drop|forget|end) (the|that|this|your|all( the| your)?) ?(background )?(jobs?|work|research)\b", re.I)
+DROP = re.compile(r"^\W*((okay|ok|hey|please|friday|can you|could you|just)\W+)*(stop|cancel|drop|forget|end) (the|that|this|your|all( the| your)?) ?(background )?(jobs?|work|research)(\W+(please|now|friday))*\W*$", re.I)  # a whole sentence, never words inside a longer one
 
 PROMPT = """You are Pookie's second self. Pookie handed you a goal and went to do something else. You work alone, in your own browser and behind the other windows, where nobody sees it.
 - Work the way they would: use their notes, their taste, their way of writing. Make the sensible choice yourself and write down that you made it. Don't come back with questions.

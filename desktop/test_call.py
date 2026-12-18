@@ -265,6 +265,109 @@ def test_names_are_heard_by_how_they_sound():
     print("names ok")
 
 
+def test_phase1_stop_words_are_whole_sentences_only():
+    import stoprules
+    import jobs
+    import voice
+    for t in ["stop", "cancel", "ruko", "bas", "Friday stop", "okay stop it", "please stop", "stop now", "stop the job", "can you stop the background work"]:
+        assert stoprules.is_cancel(t) or jobs.DROP.match(t), t
+    for t in ["please stop the music", "I can't stop laughing", "don't stop the research on dashcams please", "bas karo yaar", "cancel my gym membership", "stop the research and then play lofi",
+              "what does the stop sign mean", "never mind", "enough", "that's all"]:
+        assert not (stoprules.is_cancel(t) or jobs.DROP.match(t) or voice.stops(t)), t
+    print("stop words ok")
+
+
+def test_phase1_while_she_speaks_only_her_name_or_a_stop_word_counts():
+    import stoprules
+    for t in ["Friday wait", "hey Friday open youtube", "Friday", "stop", "bas", "okay cancel"]:
+        assert stoprules.addressed(t), t
+    for t in ["what are you doing", "open the window", "yeah that was funny", "I think friday is a good day"]:
+        assert not stoprules.addressed(t), t
+    print("addressed ok")
+
+
+def test_phase1_every_stop_is_logged_with_the_exact_words():
+    import logging
+    import stoprules
+    seen = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+    old = stoprules._log.handlers[:]
+    stoprules._log.handlers[:] = [Grab()]  # never the real stops.log
+    try:
+        stoprules.log_stop("cancel", "bas", busy=True, speaking=False)
+    finally:
+        stoprules._log.handlers[:] = old
+    assert seen == ["cancel | 'bas' | busy=True speaking=False"], seen
+    print("stop log ok")
+
+
+def test_phase1_a_hung_step_is_skipped_not_frozen():
+    import threading
+    import time as _t
+    import agent
+    a = agent.Agent.__new__(agent.Agent)
+    a.job, a.stop_flag = None, False
+    calls = []
+
+    def hang(name, args, said, **kw):
+        calls.append(name)
+        _t.sleep(5)
+        return "never", None
+    a._do = hang
+    a._check = lambda: None
+    old = agent.STEP_LIMIT
+    agent.STEP_LIMIT = 0.3
+    try:
+        t0 = _t.time()
+        out, pic = a._timed_do("click", {"name": "x"}, "click x")
+        assert out.startswith("That failed: click took more than") and _t.time() - t0 < 1.5, out
+        t0 = _t.time()
+        out, _ = a._timed_do("see", {}, "look")
+        assert len(calls) == 3 and out.startswith("That failed"), calls  # a read-only step got one more try
+        fine = lambda name, args, said, **kw: ("Clicked it.", None)  # noqa: E731
+        a._do = fine
+        assert a._timed_do("click", {}, "x") == ("Clicked it.", None)
+        def boom(name, args, said, **kw): raise agent.Stopped()
+        a._do = boom
+        try:
+            a._timed_do("click", {}, "x")
+            raise SystemExit("Stopped should pass through")
+        except agent.Stopped:
+            pass
+    finally:
+        agent.STEP_LIMIT = old
+    assert agent.TASK_LIMIT == 180
+    print("step limit ok")
+
+
+def test_phase1_watchdog_restarts_a_dead_or_stuck_loop():
+    import stoprules
+    import voice
+    assert stoprules.needs_restart(11, True) and stoprules.needs_restart(1, False) and not stoprules.needs_restart(3, True)
+    ears = voice.Ears.__new__(voice.Ears)
+    ears.gen, ears.beat, ran = 0, 0.0, []
+    ears.run = lambda: ran.append(ears.gen)
+    ears.restart()
+    ears.runner.join(2)
+    assert ears.gen == 1 and ran == [1] and ears.beat > 0
+    print("watchdog ok")
+
+
+def test_phase1_live_bar_shows_words_then_fades_after_three_seconds():
+    import livebar
+    assert livebar.visible(10.0, 9.0, True, "", 0.0)[0] is True            # 1 s after the last word: shown
+    w, st, a = livebar.visible(11.7, 9.0, True, "", 0.0)
+    assert w and 0.0 < a < 1.0                                             # 2.7 s: fading out
+    assert livebar.visible(13.5, 9.0, True, "", 0.0) == (False, False, 0.0)  # gone
+    assert livebar.visible(100.0, 0.0, False, "Doing: x", 99.0)[1] is True   # status stays while she works
+    assert livebar.visible(100.0, 0.0, False, "", 98.0)[1] is True and livebar.visible(103.5, 0.0, False, "", 98.0)[1] is False
+    assert livebar.status_text("working", "Opening WhatsApp") == "Doing: Opening WhatsApp" and livebar.status_text("thinking", "") == "Thinking" and livebar.status_text("idle", "") == ""
+    print("live bar logic ok")
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass

@@ -30,13 +30,13 @@ try:  # people and projects she talks about, from the private second brain
     NAMES += " " + re.search(r"^Names:(.+)$", (ROOT / "memory" / "pookie-second-brain.md").read_text("utf-8"), re.M).group(1).strip()
 except (OSError, AttributeError):
     pass
-# "stop" ends the conversation; "cancel" only drops what she is doing
-STOP = re.compile(r"^\W*((okay|ok|hey)\W+)?(friday\W+)?(stop(\W+(it|that|now|stop|listening))*|(please\W+)?(you can |you should |can you |time to |just )?(go )?(back )?(to )?sleep( mode)?(\W+(now|please|bro))*|(go )?(to )?sleep mode|good ?night|that's all|that is all|goodbye|bye bye)(\W+friday)?\W*$", re.I)
+# only "sleep" ends the conversation; "stop", "cancel", "ruko" and "bas" (whole sentence) only drop what she is doing
+STOP = re.compile(r"^\W*((okay|ok|hey)\W+)?(friday\W+)?((please\W+)?(you can |you should |can you |time to |just )?(go )?(back )?(to )?sleep( mode)?(\W+(now|please|bro))*|(go )?(to )?sleep mode|good ?night)(\W+friday)?\W*$", re.I)
 # a short order that ends in "sleep", also the way the small offline model mishears it; not "how much sleep" or "I want to sleep"
 SLEEP = re.compile(r"^\W*(?!.*\b(how|what|why|when|should|i|my|me|music|sounds?|deep|before|after|set|for)\b)(\w+\W+){0,5}(sleep|asleep|sleeping|slip|sleeps)\W*$", re.I)
-CANCEL = re.compile(r"^\W*(friday\W+)?(cancel( that| it)?|quiet|be quiet|shut up|enough|never ?mind|leave it)(\W+friday)?\W*$", re.I)
+from stoprules import CANCEL, addressed, is_cancel  # noqa: E402  (a stop word is a whole sentence, never a word inside one)
 FILLER = re.compile(r"^\W*(ok\w{0,3}|hmm+|uh+|um+|ah+|oh+|yeah|right|so|and|mm+|huh)\W*$", re.I)
-AWAKE_MOST = 30 * 60  # seconds without a word before an open conversation closes itself, so the mic is never left open overnight
+AWAKE_MOST = None  # she never closes the conversation by herself: only "sleep" (or a click on the orb) puts her to sleep
 YES = re.compile(r"^\W*(yes|yeah|yep|yup|ya|haan?|sure|go ahead|do it|okay|ok|send it|yes please|yes do it)(\W+(friday|please))?\W*$", re.I)
 NO = re.compile(r"^\W*(no|nope|nah|don't|do not|cancel|stop|nahi|wait)\b", re.I)
 _YES_START = re.compile(r"^\W*(yes|yeah|yep|yup|ya|haan?|sure|ok(ay)?|go ahead|do it|send it|please do|absolutely|correct|right|confirm|alright|fine|why not)\b", re.I)
@@ -284,6 +284,8 @@ class Ears(threading.Thread):
         self.http, self.rest = httpx.Client(timeout=4), {}
         self.barge, self.talking, self.slept, self.strict, self.near = Barge(), False, 0.0, False, 0.0
         self.over = None
+        self.beat, self.gen, self.runner, self.started = time.time(), 0, self, False  # beat: the last time the listening loop was seen alive
+        self.strict_echo, self.live_at = False, 0.0
         self.who, self.crowd = None, 0.0  # the voice that woke her; how much other talk there is around it
         self.voice, self.voice_at, self.floor = np.zeros(BANDS, np.float32), 0.0, 200.0
 
@@ -337,17 +339,28 @@ class Ears(threading.Thread):
                 log.warning("%s: %s", model, type(e).__name__)
         return ""
 
+    def restart(self):
+        """The watchdog found the loop dead or stuck: a fresh loop takes over; the old one retires if it ever wakes up."""
+        self.gen += 1
+        self.beat = time.time()
+        self.runner = threading.Thread(target=self.run, daemon=True)
+        self.runner.start()
+
     def run(self):
-        try:
-            self.load()
-        except Exception:
-            log.exception("speech model failed to load")
-            self.app.show("My ears didn't start.", "you can still click me and type", 15)
-            return
-        voice_id.ensure_model()
-        log.info("ears ready")
-        self.app.ready()
-        while True:
+        gen = self.gen
+        if not self.started:
+            try:
+                self.load()
+            except Exception:
+                log.exception("speech model failed to load")
+                self.app.show("My ears didn't start.", "you can still click me and type", 15)
+                return
+            voice_id.ensure_model()
+            log.info("ears ready")
+            self.app.ready()
+            self.started = True
+        while gen == self.gen:
+            self.beat = time.time()
             try:
                 # A queue, so words spoken while Whisper is busy with the last sentence aren't lost.
                 q = queue.Queue(maxsize=375)  # 30 s
@@ -371,12 +384,14 @@ class Ears(threading.Thread):
             except Exception:
                 log.info("the microphone went away (the laptop slept, or it was unplugged); trying again")
                 self.app.set_state("off")
+                self.beat = time.time()
                 time.sleep(0.7)
 
     def _loop(self, read):
-        pre, noise = collections.deque(maxlen=18), 200.0
-        while True:
+        pre, noise, gen = collections.deque(maxlen=18), 200.0, self.gen
+        while gen == self.gen:
             c, echoing, mine = read()
+            self.beat = time.time()
             if self.record is not None:  # learning the owner's voice
                 self.record.append(c)
                 continue
@@ -405,7 +420,10 @@ class Ears(threading.Thread):
                     log.info("went quiet: someone is talking")
                 if awake and not self.app.agent.busy:
                     self.app.set_state("listening")
-                if self.take(read, ([*pre] if self.who is not None else [*pre, c]) if echoing else [*pre, c][-7:], noise, direct=awake, wait=0):
+                self.strict_echo = echoing  # while she was speaking: only "Friday ..." or a bare stop word counts (see judge)
+                took = self.take(read, ([*pre] if self.who is not None else [*pre, c]) if echoing else [*pre, c][-7:], noise, direct=awake, wait=0)
+                self.strict_echo = False
+                if took:
                     self.app.mouth.left, self.barge.false = [], 0
                 elif echoing:
                     self.barge.mistaken()
@@ -417,7 +435,7 @@ class Ears(threading.Thread):
                     self.barge.quiet(c)
                     self.barge.false = 0
                     noise = self.floor = min(noise * 0.97 + lv * 0.03, 1500)
-                if self.open and time.time() - self.heard_at > AWAKE_MOST:
+                if AWAKE_MOST and self.open and time.time() - self.heard_at > AWAKE_MOST:
                     self.sleep()
                 self.app.idle("awake" if self.open else "idle")
 
@@ -504,8 +522,11 @@ class Ears(threading.Thread):
         """Record until the sentence is really over, then decide whether it was meant for Friday."""
         heard = last = checked = 0.0  # seconds of audio, not the clock: the queue may be catching up
         voiced, guess, spot, start, turn, others, mine_until, far, early = wait == 0, None, None, 0, 0.0, 0, 0.0, 0, False
+        live, self.live_at, echo_now = None, 0.0, False
         while heard < (25 if direct else 60):
-            c = read()[0]
+            got = read()
+            c, echo_now = got[0], got[1]
+            self.beat = time.time()
             heard += CHUNK / SR
             frames.append(c)
             if self.vad(c) > 0.4 and (not direct or level(c) > 0.3 * self.near):  # talk further away (a video, other people) doesn't count as Pookie
@@ -538,6 +559,10 @@ class Ears(threading.Thread):
                     checked, start = heard, max(len(frames) - 33, 0)
                     self.crowd = 1.0
                     spot = Guess(self.hear, np.concatenate(frames[start:]))
+            if direct and voiced and heard - self.live_at >= 1.0 and not echo_now and pause < 0.5 and not (live and live.is_alive()):
+                self.live_at = heard
+                live = threading.Thread(target=self._live, args=(np.concatenate(frames[-110:]),), daemon=True)  # the last ~9 s
+                live.start()
             if voiced and guess is None and pause > (0.3 if direct else 0.6):  # start reading the words during the pause, not after it
                 guess = Guess(self.read if direct else self.hear_wake, np.concatenate(frames), self.over if direct else None)
             if voiced and guess and direct and not early and guess.ready() and guess.out and (self.who is None or mine_until > 0) and not echoing_now(self):
@@ -556,6 +581,15 @@ class Ears(threading.Thread):
         self.crowd = max(self.crowd * 0.7, min(far / max(len(frames), 1) * 2, 1.0))
         return self.judge(np.concatenate(frames).astype(np.float32) / 32768.0, direct, guess and guess.text())
 
+    def _live(self, audio):
+        """What was said so far, for the words bar. Only for the conversation, read on this PC."""
+        try:
+            text = self.hear(audio.astype(np.float32) / 32768.0)
+            if text:
+                self.app.live(text)
+        except Exception:
+            log.exception("live words failed")
+
     def judge(self, audio, direct, text=None):
         began = time.time()
         if len(audio) < 0.35 * SR:
@@ -572,6 +606,9 @@ class Ears(threading.Thread):
             return
         rest = (text[call.end():] if call else text).strip(" ,.!?-") if woke else text  # whatever was said before "Hey Friday" wasn't for her
         if not stops(rest) and self.app.mouth.echo(text):
+            return
+        if self.strict_echo and not (call or addressed(text) or stops(rest)):  # she was speaking: talk that isn't for her doesn't stop her, and she carries on
+            log.info("ignored while speaking: not addressed to Friday")
             return
         if not direct and rest:  # she woke up and there is more: read it properly
             better = text
@@ -599,6 +636,7 @@ class Ears(threading.Thread):
         self.heard_at = time.time()
         self.near = 0.7 * self.near + 0.3 * loudness([loud])  # how loud Pookie is from where they are now
         log.info("heard %d words (%s), %.1f s after the pause", len(rest.split()), "wake phrase" if woke else "conversation", time.time() - began)
+        self.app.live(rest)
         self.app.heard(rest, woke, sure)
         return True
 

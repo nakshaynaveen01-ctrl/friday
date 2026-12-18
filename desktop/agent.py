@@ -184,6 +184,11 @@ MAILBOX = re.compile(r"^(?!.*\b(open (my |the )?(g?mail|inbox)|click|scroll|on (
 TWO_THINGS = re.compile(r"\b(and|then|after that|also)\b", re.I)
 
 
+STEP_LIMIT = 30  # seconds one step may take before it is skipped
+SLOW_STEPS = {"ask_friday", "ask_claude", "accounts", "play", "files", "start_job"}  # these wait on the internet or on a song: longer
+TASK_LIMIT = 180  # seconds for a whole foreground task
+
+
 class Stopped(Exception):
     pass
 
@@ -545,6 +550,9 @@ class Agent:
         self.stop_flag = True
 
     def _check(self):
+        if not self.stop_flag and not self.job and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+            from stoprules import log_stop
+            log_stop("esc", "", what="the Esc key was down")
         if self.stop_flag or not self.job and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:  # Esc; a hidden job only stops when told
             raise Stopped
 
@@ -626,6 +634,9 @@ class Agent:
         finally:
             hands.finish()
             self.busy = False
+        if not (answer or "").strip():  # never silent
+            log.info("nothing to say after a task: said so")
+            answer = "I couldn't finish that one, Pookie. Say it again?"
         if sure and NOT_ME.search(answer):
             answer = "Sorry, I didn't get that. Say it again?"
         if NOT_ME.search(answer):  # talk in the room: say nothing, remember nothing
@@ -703,6 +714,28 @@ class Agent:
     def _tools_for(text):
         return True if CALLING.search(text) else [t for t in TOOLS if t["function"]["name"] != "call_whatsapp"]
 
+    def _timed_do(self, name, args, said, **kw):
+        """One step with a time limit: if it hangs it is skipped (a read-only step is tried once more) and the model is told, so nothing freezes."""
+        limit = STEP_LIMIT * (4 if name in SLOW_STEPS else 1)
+        for attempt in range(2 if name in ("see", "look", "show_page") else 1):
+            box = {}
+
+            def run():
+                try:
+                    box["out"] = self._do(name, dict(args), said, **kw)
+                except BaseException as e:  # noqa: BLE001  (Stopped, NeedsYes, anything: handled by the caller as before)
+                    box["err"] = e
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            t.join(limit)
+            if not t.is_alive():
+                if "err" in box:
+                    raise box["err"]
+                return box["out"]
+            log.info("step %s took over %d s: skipped%s", name, limit, ", trying once more" if attempt == 0 and name in ("see", "look", "show_page") else "")
+            self._check()
+        return f"That failed: {name} took more than {limit} seconds, so it was skipped. Tell Pookie in one sentence, then try another way.", None
+
     def _opening(self, text, did=(), look=""):
         return [{"role": "system", "content": PROMPT + time.strftime("\nNow: %A %d %B %Y, %H:%M.") + knows.about(text) + self.memory.hints(text) + self._news(text)}, *self.history[-6:],
                 {"role": "user", "content": f"{text}\n\n[Active window: {hands.active_title()}]"
@@ -764,7 +797,7 @@ class Agent:
             except Exception:
                 pass
         msgs = self._opening(text, did, look)
-        began, end, bad, steps = time.time(), time.time() + 240, 0, []
+        began, end, bad, steps = time.time(), time.time() + TASK_LIMIT, 0, []
         copied, warned, acted = "", 0, bool(did)
         replay, replayable = [], not did
         for _step in range(30):
@@ -830,7 +863,7 @@ class Agent:
                 copied = str(args.get("text", "")) if name == "copy_text" else copied
                 raw = dict(args)
                 before = hands.looks() if name == "click" and not self.on_web and n == len(calls) - 1 else None
-                result, pic = self._do(name, args, said, last=n == len(calls) - 1, finish=bool(done))
+                result, pic = self._timed_do(name, args, said, last=n == len(calls) - 1, finish=bool(done))
                 if name == "play" and isinstance(result, music.Said):
                     log.info("step play: %s", "ok" if result.startswith(("Playing", "Paused", "There's an ad")) or "already" in result else "didn't start")
                     if n == len(calls) - 1 and not TWO_THINGS.search(re.sub(r"^\W*(and|then|also)\b", "", said, flags=re.I)):

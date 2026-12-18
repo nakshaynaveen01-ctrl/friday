@@ -52,6 +52,8 @@ from agent import Agent  # noqa: E402
 from blob import BANDS, COLORS, SIZE, Blob  # noqa: E402
 from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
+from livebar import LiveBar  # noqa: E402
+from stoprules import log_stop, needs_restart  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
 ABOUT_IT = re.compile(r"^\W*(no+|nope|not (that|this|the|there)|instead|also|and (also|then)|actually|wait|i mean|i meant|the other|wrong|faster|hurry|yes|yeah|use|with|without|in (the )?(brave|chrome|edge))\b", re.I)
@@ -96,6 +98,7 @@ class App:
         for event, do in (("<Button-1>", self._down), ("<B1-Motion>", self._drag), ("<ButtonRelease-1>", self._up), ("<Button-3>", self._menu)):
             self.root.bind(event, do)
         self.captions = Captions(self.root, self._button, self._typed)
+        self.bar, self.doing = LiveBar(self.root), ""
         self.captions.place(x, y, SIZE, sh)
         self.tick_n, self.moved, self.hidden, self.full = 0, False, False, False
         self.mouth = Mouth(self._spoken, GREETINGS + FILLERS)
@@ -109,11 +112,16 @@ class App:
         threading.Thread(target=self._phone, daemon=True).start()
         threading.Thread(target=self._watch_calls, daemon=True).start()
         threading.Thread(target=self._harvest_contacts, daemon=True).start()
+        threading.Thread(target=self._watchdog, daemon=True).start()
         self._tick()
 
     # ---- called from other threads ----
     def set_state(self, s):
         self.state = s
+
+    def live(self, text):
+        """Your words, as they are being read, for the bar above the orb."""
+        self.ui.put(lambda: self.bar.set_words(text))
 
     def idle(self, s):
         if self.mouth.speaking:
@@ -147,6 +155,7 @@ class App:
             self.mouth.say("Okay. I'll pick up your WhatsApp calls after a few rings, take a message and tell you. Say stop answering my calls to turn it off." if not m.group(1) else "Okay, I won't answer your calls.")
             return
         if stops(text) or CANCEL.match(text):
+            log_stop("sleep" if stops(text) else "cancel", text, busy=self.agent.busy, speaking=self.mouth.speaking, waiting=bool(self.pending), jobs=len(self.jobs.running()), woke=woke)
             if self.pending:
                 self.pending["done"].set()
             self.mouth.stop()
@@ -185,6 +194,7 @@ class App:
             if about_job:
                 self.mouth.say(about_job)
         elif (sup := SUPERSEDE.match(text)) and len(sup.group(2).split()) >= 3 and (self.agent.busy or self.todo or self.jobs.running()):
+            log_stop("supersede", text, busy=self.agent.busy)
             self.mouth.stop()  # the new request takes over from whatever is running
             self.agent.stop()
             self.agent.extra.clear()
@@ -342,6 +352,20 @@ class App:
                 told = True
                 log.info("ringing, but no Accept button found; windows: %s; buttons: %s", self.wa.windows_seen(), self.wa.labels())
 
+    def _watchdog(self):
+        """Every 10 seconds: is the listening loop alive? If it has stopped or gone quiet for over 10 s, a fresh one takes over."""
+        time.sleep(40)
+        while True:
+            time.sleep(10)
+            if self.in_call or not SETTINGS.get("listening") or not self.ears.started:
+                continue
+            age = time.time() - self.ears.beat
+            if needs_restart(age, self.ears.runner.is_alive()):
+                log.info("watchdog: the listening loop was %s for %d s; restarted it", "dead" if not self.ears.runner.is_alive() else "stuck", age)
+                log_stop("watchdog", "", loop_age=int(age), busy=self.agent.busy, speaking=self.mouth.speaking)
+                self.ears.restart()
+                self.ui.put(lambda: self.captions.status("My ears stalled, so I restarted them.", 6))
+
     def _harvest_contacts(self):
         """Names from her own WhatsApp chat list (what is on screen), kept on this PC, so "Rianch" can be heard as Reyaansh. Reads only; every 15 minutes."""
         import listen
@@ -471,6 +495,7 @@ class App:
 
     def step(self, label):
         self.state = "working"
+        self.doing = label
         self.note(label)
 
     def answer(self, text):
@@ -636,9 +661,11 @@ class App:
             save_settings()
             self._place()
         elif self.in_call:  # a click on the orb ends the call
+            log_stop("click", "", what="ended the call")
             self.call_stop.set()
         elif self.ears.open or self.ears.listen_now or self.agent.busy or self.mouth.speaking:  # awake: a click sends her to sleep
-            self.heard("stop")
+            log_stop("click", "", what="sent her to sleep", busy=self.agent.busy, speaking=self.mouth.speaking)
+            self.heard("go to sleep")
         else:
             self.ears.listen_now = True
             self.captions.type_here()
@@ -646,7 +673,7 @@ class App:
     def _menu(self, e):
         m, on = tk.Menu(self.root, tearoff=0), SETTINGS["listening"]
         if self.ears.open:
-            m.add_command(label="End conversation", command=lambda: self.heard("stop"))
+            m.add_command(label="End conversation", command=lambda: self.heard("go to sleep"))
         m.add_command(label="Turn microphone off" if on else "Turn microphone on", command=self._mic)
         m.add_command(label="Learn my voice again" if voice_id.active() else "Learn my voice (only obey me)",
                       command=lambda: threading.Thread(target=self._learn, daemon=True).start())
@@ -688,6 +715,7 @@ class App:
             self.layer.show(self.blob.step(min(now - self.last, 0.1), s, voice))
         self.last = now
         self.captions.draw(tuple(int(120 + c * 0.53) for c in COLORS[s]))
+        self.bar.tick(s, self.doing, self.root.winfo_x(), self.root.winfo_y(), SIZE)
         self.tick_n += 1
         if self.tick_n % 12 == 0:
             hands.note_foreground()
@@ -695,7 +723,7 @@ class App:
             if full and not self.full:  # a film or game just took over the screen: stop talking, go to sleep and disappear
                 self.full = True
                 if self.ears.open or self.ears.listen_now or self.agent.busy or self.mouth.speaking or self.captions.shown:
-                    self.heard("stop")
+                    self.heard("go to sleep")
                 s = self.state
                 self.captions.clear()
             if self.full and not full and self.later:
