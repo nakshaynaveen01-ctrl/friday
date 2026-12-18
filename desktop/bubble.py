@@ -54,6 +54,7 @@ from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
 from livebar import LiveBar  # noqa: E402
 import jobspanel  # noqa: E402
+import phone as phonebook  # noqa: E402
 from stoprules import log_stop, needs_restart  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
@@ -113,6 +114,7 @@ class App:
         threading.Thread(target=self._reminders, daemon=True).start()
         threading.Thread(target=self._phone, daemon=True).start()
         threading.Timer(30, self._resume_jobs).start()
+        threading.Thread(target=self._calls_done, daemon=True).start()
         threading.Thread(target=self._watch_calls, daemon=True).start()
         threading.Thread(target=self._harvest_contacts, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
@@ -192,6 +194,9 @@ class App:
                     time.sleep(0.05)
                 self.heard(text, woke, sure)
             threading.Thread(target=again, daemon=True).start()
+        elif not self.in_call and (told := phonebook.parse_save(text)):  # "Reyaansh's number is 98765 43210"
+            self.mouth.stop()
+            threading.Thread(target=self._save_number, args=told, daemon=True).start()
         elif (about_job := self.jobs.said(text)) is not None:  # "show me", "hide it", "how's it going"
             self.mouth.stop()
             self.ui.put(self.captions.clear)
@@ -256,8 +261,35 @@ class App:
         """Pookie asked for a call. Asks for a spoken yes with the name said back; then Friday calls and talks (call.py), and Pookie hears a summary."""
         if self.in_call:
             return "I'm already on a call."
+        if phonebook.ready(self._cloud):  # real phone calls are set up: they replace the WhatsApp ones
+            threading.Thread(target=self._phone_call, args=(name, purpose), daemon=True).start()
+            return "Checking the number with Pookie. Say nothing more."
         threading.Thread(target=self._call, args=(name, purpose), daemon=True).start()
         return "Asking Pookie to confirm the call. Say nothing more."
+
+    def _save_number(self, name, number):
+        while self.agent.busy or self.mouth.speaking:
+            time.sleep(0.2)
+        if self.confirm(f"Save {phonebook.spoken(number)} for {name}?"):
+            phonebook.save(name, number)
+            self.mouth.say(f"Saved. Say call {name.split()[0]} about something, and I'll ask you first.")
+        else:
+            self.mouth.say("Okay, I didn't save it.")
+
+    def _phone_call(self, name, purpose):
+        """A real phone call: only to a number Pookie saved, and only after a spoken yes with the number read back."""
+        while self.agent.busy or self.mouth.speaking:
+            time.sleep(0.2)
+        entry = phonebook.lookup(name)
+        if not entry:
+            self.mouth.say(f"I don't have a number for {name}. Tell me, like: {name.split()[0]}'s number is, and then the digits.")
+            return
+        why = purpose.strip() or "a quick hello"
+        if not self.confirm(f"Call {entry['name']} on {phonebook.spoken(entry['number'])} about {why}? I'll say I'm your AI assistant."):
+            self.mouth.say("Okay, I won't call.")
+            return
+        log.info("phone call requested")
+        self.mouth.say(phonebook.dial(self._cloud, entry["name"], entry["number"], why))
 
     def _call(self, name, purpose, incoming=False):
         import call as callmod
@@ -639,6 +671,27 @@ class App:
                     self.jobs.all[-1].phone = True
                 if problem and "already" in problem:
                     self._say_phone("I'm busy with two jobs on the laptop, Pookie. Send it again in a bit.")
+
+    def _calls_done(self):
+        """Finished phone calls wait on the online copy: save each as a note in Documents\\Friday Calls and say the gist. (Her WhatsApp summary was already sent.)"""
+        while True:
+            time.sleep(60)
+            if self.in_call or not (ENV.get("FRIDAY_URL") or "").startswith("https://"):
+                continue
+            try:
+                got = self._cloud("/api/phone/take", {})
+            except (httpx.HTTPError, ValueError):
+                continue
+            for rec in (got or {}).get("calls", [])[:10]:
+                try:
+                    path = phonebook.save_record(rec)
+                    log.info("phone call saved: %s", path)
+                except OSError:
+                    log.exception("couldn't save the call note")
+                who = rec.get("name") or rec.get("from") or "someone"
+                gist = (rec.get("summary") or "")[:220]
+                self._notice(f"Call with {who} is over. Notes saved.", 12)
+                self._when_free(lambda w=who, g=gist, m=rec.get("mode"): self.mouth.say(f"Pookie, your call with {w} is over. {g}" if m == "out" else f"Pookie, {w} left a message. {g}"))
 
     def _say_phone(self, text):
         try:

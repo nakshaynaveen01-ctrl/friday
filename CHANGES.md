@@ -134,3 +134,29 @@ case is still reported to the model as before.
 **Not tested:** a real Windows notification (I didn't pop one on your screen), what the panel looks like, a real restart with a real job in flight, real model behaviour of "on_step" and the self-check.
 
 **Limits:** the job that resumes starts a fresh model conversation with the saved plan and facts; pages it had open are not reopened. A job paused by hand is not auto-resumed after a restart.
+
+## Phase 6: real phone calls (Plivo, on Render) (19 Dec 2026)
+
+**Status: built and tested with a fake phone company. Not live yet: it needs your Plivo account, number and keys (see `PHONE-SETUP.md`). Nothing was dialled and nothing was bought.**
+
+**What changed**
+1. **Outgoing** ("Friday, call Reyaansh about the samples"): the orb checks it has a saved number, reads it back ("Call Reyaansh on +91 98765 43210 about samples? I'll say I'm your AI assistant") and dials only after your yes. The online copy rings through Plivo. She opens with the fixed line "Hi, this is Friday, Pookie's AI assistant. I'm calling about ...", talks, then WhatsApps you a summary and saves a note in `Documents\Friday Calls` (summary + what was said). The orb also says the gist when you're free.
+2. **Numbers:** you say "Reyaansh's number is 98765 43210"; she reads it back and saves it only on your yes, in `memory/desktop/phone-contacts.json` (this laptop only, not on GitHub). Two people with the same first name: she asks for the full name, never guesses.
+3. **Incoming:** forward your calls to the Plivo number. She greets ("Pookie can't pick up right now. May I take a message?"), asks who and why, thanks them, then texts you the summary. She answers nothing else.
+4. **Languages:** English, Hindi (Devanagari) and Hinglish. If the caller speaks Hindi, the listening and speaking switch to Hindi.
+5. **Safety, in code and not only in the model's instructions:**
+   - 5 minutes per call (Plivo cuts it too), 10 calls a day, 12 turns.
+   - Numbers must be a normal phone number: no 112/100, toll-free, 1860 or 140 numbers.
+   - Topics about payments or codes are refused before dialling.
+   - If the model ever agrees to something, accepts to pay or asks for an OTP/card/password, its reply is replaced with a refusal and the call ends. If the other person offers a secret, the call ends politely.
+   - Webhooks carry a secret in the address; wrong secret gets 403.
+   - Always says she's an AI. Free models only, never your Claude usage.
+6. **Works with the laptop off** for incoming calls (Render). Outgoing calls start from the orb, so the laptop must be on.
+
+**Tests:** 13 server tests (`node test_phone.mjs`: limits, secret, opener, summary once, guard, silence, Hindi, caps, lost hangup) and 4 orb tests. All pass. A local boot of the server answered 403 to a wrong secret and 401 without the passcode.
+
+**Not tested (needs your account):** a real call, Plivo's real speech field name and `en-IN`/`hi-IN` support, the forwarding codes on your carrier, how natural the pauses feel.
+
+**Old WhatsApp call code:** left in place on purpose. When real calls are set up on the online copy the orb uses them; until then WhatsApp calling still works. Remove it after a real Plivo call has worked (your OK first).
+
+**Known limits:** no live streaming (there is a short pause before each reply); outgoing calls can't be started by WhatsApp text from your phone yet; the Plivo balance, not a bill, caps spending.

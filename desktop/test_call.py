@@ -839,6 +839,72 @@ def test_phase5_pause_blocks_the_job_and_cancel_frees_it():
     print("pause blocks ok")
 
 
+def test_phase6_numbers_and_saving():
+    import phone as pb
+    assert pb.clean_number("98765 43210") == "+919876543210" and pb.clean_number("+44 7700 900123") == "+447700900123"
+    for bad in ("112", "100", "1800 123 4567", "140", "abc", ""):
+        assert pb.clean_number(bad) is None, bad
+    assert pb.parse_save("Reyaansh's number is 98765 43210") == ("Reyaansh", "+919876543210")
+    assert pb.parse_save("Friday, save Priya Sharma phone number 9988776655") == ("Priya Sharma", "+919988776655")
+    assert pb.parse_save("my number is 9876543210") is None  # not a contact
+    assert pb.parse_save("what is the number of the bus 4521") is None
+    assert pb.parse_save("Anil's number is 112") is None
+    assert pb.spoken("+919876543210") == "+91 98765 43210"
+    print("phone numbers ok")
+
+
+def test_phase6_contacts_lookup_and_call_note():
+    import tempfile, pathlib, phone as pb
+    d = pathlib.Path(tempfile.mkdtemp())
+    pb.FILE, pb.FOLDER = d / "c.json", str(d / "Friday Calls")
+    assert pb.lookup("Reyaansh") is None
+    pb.save("Reyaansh Tetr", "+919876543210")
+    assert pb.lookup("Reyaansh")["number"] == "+919876543210" and pb.lookup("reyaansh tetr")
+    pb.save("Reyaansh Kumar", "+919000000000")
+    assert pb.lookup("Reyaansh") is None  # two people: never guess
+    assert pb.lookup("Reyaansh Kumar")["number"] == "+919000000000"
+    path = pb.save_record({"mode": "out", "name": "Reyaansh Tetr", "topic": "samples", "seconds": 40, "summary": "Will send Friday.", "at": 1_700_000_000_000,
+                           "transcript": [{"who": "me", "text": "Hi, this is Friday, Pookie's AI assistant."}, {"who": "them", "text": "Hello"}]})
+    text = open(path, encoding="utf-8").read()
+    assert "Will send Friday." in text and "AI assistant" in text and path.endswith(".md")
+    print("phone contacts and notes ok")
+
+
+def test_phase6_dial_asks_server_and_reports():
+    import phone as pb
+    sent = []
+    ok = lambda path, body=None: sent.append((path, body)) or ({"ready": True} if "status" in path else {"ok": True})  # noqa: E731
+    assert pb.ready(ok) and "Calling Reyaansh" in pb.dial(ok, "Reyaansh", "+919876543210", "samples")
+    assert sent[-1] == ("/api/phone/call", {"to": "+919876543210", "name": "Reyaansh", "topic": "samples"})
+    assert "limit" in pb.dial(lambda p, b=None: {"ok": False, "error": "That is 10 calls today, the limit."}, "A", "+911", "x")
+    assert "couldn't reach" in pb.dial(lambda p, b=None: None, "A", "+911", "x")
+    assert pb.ready(lambda p, b=None: None) is False
+    print("phone dial ok")
+
+
+def test_phase6_orb_never_dials_without_a_yes_or_a_saved_number():
+    import tempfile, pathlib, phone as pb, bubble
+    pb.FILE = pathlib.Path(tempfile.mkdtemp()) / "c.json"
+    said, asked, dialled = [], [], []
+    orig = pb.dial
+    pb.dial = lambda *a: dialled.append(a) or "dialled"
+    app = types.SimpleNamespace(agent=types.SimpleNamespace(busy=False), mouth=types.SimpleNamespace(speaking=False, say=lambda t: said.append(t)),
+                                confirm=lambda q: asked.append(q) or ANSWER[0], _cloud=lambda *a: None)
+    try:
+        ANSWER = [False]
+        bubble.App._phone_call(app, "Reyaansh", "samples")
+        assert not dialled and "don't have a number" in said[-1]
+        pb.save("Reyaansh", "+919876543210")
+        bubble.App._phone_call(app, "Reyaansh", "samples")
+        assert asked and "98765 43210" in asked[-1] and "AI assistant" in asked[-1] and not dialled  # said no: no call
+        ANSWER[0] = True
+        bubble.App._phone_call(app, "Reyaansh", "samples")
+        assert len(dialled) == 1 and dialled[0][2] == "+919876543210"
+    finally:
+        pb.dial = orig
+    print("orb phone confirm ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

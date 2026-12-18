@@ -94,7 +94,7 @@ TOOLS = [
           "or asks you to tell Claude something. Say exactly what should change and why.", ["note"], note="string"),
     _tool("copy_text", "Put a finished draft or a prompt on the clipboard so Pookie can paste it.", ["text"], text="string"),
     _tool("switch_window", "Bring an open window to the front by part of its title.", ["name"], name="string", done=DONE),
-    _tool("call_whatsapp", "Phone someone on WhatsApp and talk to them for Pookie, only when Pookie asked out loud to call them. name: the contact (the right spelling, not a mishearing). purpose: what the call is for, in a few words. "
+    _tool("call_whatsapp", "Phone someone and talk to them for Pookie (a real phone call when that is set up, otherwise WhatsApp), only when Pookie asked out loud to call them. name: the contact (the right spelling, not a mishearing). purpose: what the call is for, in a few words. "
           "Pookie is asked to say yes first.", ["name", "purpose"], name="string", purpose="string"),
 ]
 SLIM = _slim(TOOLS)

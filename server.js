@@ -9,6 +9,7 @@ import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildIdeas, parseDo } from './ideas.js';
 import { createMemory } from './memory.js';
+import { createPhone } from './phone.js';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 
@@ -1008,10 +1009,38 @@ async function serveStatic(req, res) {
   } catch { send(res, 404, { error: 'not found' }); }
 }
 
+// ---- Real phone calls (Plivo): see phone.js. Not set up until the PLIVO_* settings exist on the server. ----
+const phone = createPhone({
+  env: process.env,
+  llm: (messages) => llm(messages, true),
+  notify: (text) => waSendOrHold(WA_ALLOWED[0] || MY_WA_NUMBER, text, 'call'),
+  kv: { get: (k, d) => mem.kvGet(k, d), set: (k, v) => mem.kvSet(k, v) },
+});
+setInterval(() => phone.sweep(), 30_000).unref?.();
+
+async function readForm(req) {
+  let body = '';
+  for await (const chunk of req) { body += chunk; if (body.length > 100_000) throw new Error('request too large'); }
+  if (!body) return {};
+  if (body.trim().startsWith('{')) { try { return JSON.parse(body); } catch { return {}; } }
+  return Object.fromEntries(new URLSearchParams(body));
+}
+
+async function plivoRoute(req, res, url) {
+  const form = await readForm(req);
+  const base = (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, '');
+  const out = url.pathname === '/plivo/hangup'
+    ? await phone.hangup({ q: url.searchParams, form })
+    : await phone.answer({ q: url.searchParams, form, action: `${base}/plivo/turn` });
+  res.writeHead(out.status, { 'Content-Type': out.status === 200 && out.body.startsWith('<?xml') ? 'text/xml' : 'text/plain' });
+  res.end(out.body);
+}
+
 createServer(async (req, res) => {
   try {
     const pathOnly = new URL(req.url, 'http://x');
     if (pathOnly.pathname === '/webhook/whatsapp') return waWebhook(req, res, pathOnly);
+    if (req.method === 'POST' && ['/plivo/answer', '/plivo/turn', '/plivo/hangup'].includes(pathOnly.pathname)) return plivoRoute(req, res, pathOnly); // guarded by a secret in the address, not the passcode
     if (!req.url.startsWith('/api/')) return serveStatic(req, res);
     if (PASSCODE && req.headers['x-friday-passcode'] !== PASSCODE) return send(res, 401, { error: 'passcode needed' });
     if (req.method === 'GET' && req.url === '/api/status') return send(res, 200, await status());
@@ -1020,6 +1049,10 @@ createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/api/chat') return send(res, 200, await chat(await readJson(req)));
     if (req.method === 'POST' && req.url === '/api/act') return fromThisLaptop(req) ? send(res, 200, { result: await act(await readJson(req)) }) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/due') return fromThisLaptop(req) ? send(res, 200, { due: await takeDue() }) : send(res, 404, { error: 'unknown route' });
+    const fromOrb = req.headers['x-friday-job'] === '1' && !req.headers.origin;
+    if (req.method === 'POST' && req.url === '/api/phone/status') return fromOrb ? send(res, 200, { ready: phone.ready(), today: await phone.usedToday() }) : send(res, 404, { error: 'unknown route' });
+    if (req.method === 'POST' && req.url === '/api/phone/call') return fromOrb ? send(res, 200, await phone.startCall(await readJson(req))) : send(res, 404, { error: 'unknown route' });
+    if (req.method === 'POST' && req.url === '/api/phone/take') return fromOrb ? send(res, 200, { calls: await phone.take() }) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/pc/take') return req.headers['x-friday-job'] === '1' && !req.headers.origin ? send(res, 200, { tasks: await takePc() }) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/pc/say') {
       if (req.headers['x-friday-job'] !== '1' || req.headers.origin || !PASSCODE) return send(res, 404, { error: 'unknown route' });
