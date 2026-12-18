@@ -9,3 +9,5 @@ uiautomation==2.0.29
 pillow==13.0.0
 httpx==0.29.0
 websocket-client==1.9.2
+pypdf==7.4.0
+# optional, faster voice on a graphics chip: see gpu_voice.py

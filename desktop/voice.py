@@ -12,6 +12,7 @@ import numpy as np
 import sounddevice as sd
 
 import listen
+import turn
 import voice_id
 from barge import Barge, power
 from blob import BANDS, bands
@@ -19,7 +20,7 @@ from common import ENV, ROOT, SETTINGS, SR, log
 from tts import RATE, Voice, pieces, spread
 
 CHUNK = 1280  # 80 ms
-_F = r"(friday|freunde?|freddy|fridays|fri day|fryday|freeday|frida|friede?y|friday's)"
+_F = r"(friday|fridey|freunde?|freddy|fridays|fri day|fryday|freeday|frida|friede?y|friday's)"
 WAKE = re.compile(rf"\b((wake|woke|make|walk|week|wait|we'?ll|break) ?(up|of|a|cup)|wake|hey|hay|hi|hello|ok|okay)\W+{_F}\b\W*|\b{_F}\W+wake ?up\b\W*"
                   rf"|^\W*{_F}\W+(?=(open|play|pause|search|find|show|tell|what|who|when|where|how|can|could|check|read|send|remind|close|call|stop|turn)\b)"
                   rf"|^\W*(a|eh|ay|they|high|hate|say|and)\W+{_F}\b\W*|^\W*friday\W*$", re.I)
@@ -105,7 +106,7 @@ class Mouth:
 
     def say(self, text):
         self.said = text
-        parts = pieces(text)
+        parts = pieces(text, bool(self.voice.quick))
         for i, part in enumerate(parts):
             self.line.append((part, i == 0, i == len(parts) - 1))
             self.q.put((self.gen, *self.line[-1]))
@@ -156,6 +157,7 @@ class Mouth:
             self.voice.load()
             self.voice.warm(self.warm_lines)
             log.info("voice ready")
+            threading.Thread(target=self.voice.load_quick, daemon=True).start()
         except Exception:
             log.exception("local voice didn't load; using the online one")
         while True:
@@ -201,12 +203,47 @@ class Mouth:
 class Guess(threading.Thread):
     """Reads what was said so far in the background; thrown away if she keeps talking."""
 
-    def __init__(self, how, frames):
+    def __init__(self, how, frames, over=None):
         super().__init__(daemon=True)
-        self.how, self.audio, self.out = how, frames.astype(np.float32) / 32768.0, None
+        self.how, self.audio, self.out, self.over, self.done = how, frames.astype(np.float32) / 32768.0, None, over, None
         self.start()
 
     def run(self):
+        ear = threading.Thread(target=self._over, daemon=True) if self.over else None
+        try:
+            if ear:
+                ear.start()
+                self._words()
+                ear.join(0.3)
+            else:
+                self._words()
+        except Exception:
+            log.exception("reading speech failed")
+
+    def _over(self):
+        """Did it sound finished? None if that can't be told."""
+        try:
+            self.done = self.over(self.audio)
+        except Exception:
+            log.exception("turn check failed")
+
+    def patience(self):
+        """How long a silence means "your turn", from the words and the tone together."""
+        text, done = self.out or "", self.done
+        words = listen.finished(text)
+        if len(text.split()) < 4 and (stops(text) or CANCEL.match(text) or YES.match(text) or NO.match(text)):
+            return 0.35  # "stop", "yes", "no": never a wait
+        if listen.HANGING.search(text):
+            return 2.8  # "and then, um...": leave time to think
+        if done is None:
+            return 0.6 if words else 1.6
+        if words and done > 0.5:
+            return 0.35  # a whole sentence, said like one: answer straight away
+        if words:
+            return 0.85
+        return 0.9 if done > 0.85 else 1.6
+
+    def _words(self):
         try:
             self.out = self.how(self.audio)
         except Exception:
@@ -226,12 +263,19 @@ class Ears(threading.Thread):
         self.app, self.open, self.heard_at, self.listen_now, self.record, self.model = app, False, 0.0, False, None, None
         self.http, self.rest = httpx.Client(timeout=4), {}
         self.barge, self.talking, self.slept, self.strict, self.near = Barge(), False, 0.0, False, 0.0
+        self.over = None
         self.who, self.crowd = None, 0.0  # the voice that woke her; how much other talk there is around it
         self.voice, self.voice_at, self.floor = np.zeros(BANDS, np.float32), 0.0, 200.0
 
     def load(self):
         self.vad = listen.Vad()
         self.model = listen.Listener()
+        try:
+            self.over = turn.Turn()
+            self.over(np.zeros(SR, np.float32))
+        except Exception:  # without it she goes by the words alone, as before
+            log.exception("turn model didn't load")
+            self.over = None
 
     def hear(self, audio):
         """What was said, read on this PC."""
@@ -329,12 +373,19 @@ class Ears(threading.Thread):
                 pre.clear()
             elif (self.barge.over(c, mine) and speech > 0.5 and lv > 0.45 * self.near) if echoing else speech > 0.5 and lv > max(60, 0.3 * self.near if self.open else 0):
                 awake = self.app.pending is not None or self.app.agent.busy and not self.app.agent.stop_flag or self.open
+                if echoing and self.who is not None:  # somebody talks over her: only Pookie may stop her, not a friend or a video
+                    frames = [*pre, c]
+                    if not self._mine(read, frames):
+                        pre.clear()
+                        continue
+                    pre.clear()
+                    pre.extend(frames)
                 if echoing:  # talking over her: she stops first and works out what was said after
                     self.app.mouth.hush()
                     log.info("went quiet: someone is talking")
                 if awake and not self.app.agent.busy:
                     self.app.set_state("listening")
-                if self.take(read, [*pre, c] if echoing else [*pre, c][-7:], noise, direct=awake, wait=0):
+                if self.take(read, ([*pre] if self.who is not None else [*pre, c]) if echoing else [*pre, c][-7:], noise, direct=awake, wait=0):
                     self.app.mouth.left, self.barge.false = [], 0
                 elif echoing:
                     self.barge.mistaken()
@@ -354,11 +405,28 @@ class Ears(threading.Thread):
         """Open a conversation: everything said is for Friday, with no wake phrase, until "stop"."""
         if len(frames):
             self.near = loudness(frames)
-            try:
-                self.who = self._voice(np.concatenate([np.asarray(f, np.float32) for f in frames]) / 32768.0)
-            except Exception:
-                log.exception("voice check failed")
+            self._follow(np.concatenate([np.asarray(f, np.float32) for f in frames]) / 32768.0)
+        elif self.who is None:  # woken by a click
+            self.who = voice_id.usual()
         self.open, self.heard_at = True, time.time()
+
+    def _follow(self, audio):
+        """Follow the voice that said "Hey Friday": only those two words count, not the friends talking before and after."""
+        try:
+            cut = self.model.where(audio[-8 * SR:], WAKE)
+            v = voice_id.embed(cut) if cut is not None else None
+        except Exception:
+            log.exception("voice check failed")
+            return
+        usual = voice_id.usual()
+        if v is None:
+            self.who = usual if usual is not None else self.who
+            return
+        voice_id.woke_by(v)
+        if usual is not None and float(usual @ v) > 0.35:  # it's Pookie: what she knows of the voice from before makes it surer
+            v = usual * 0.6 + v * 0.4
+            v /= np.linalg.norm(v)
+        self.who = v
 
     def _voice(self, audio):
         """A fingerprint of the voice in this clip: only its loud parts, so people further away don't blur it."""
@@ -388,6 +456,22 @@ class Ears(threading.Thread):
     def sleep(self):
         self.who = None
         self.open, self.listen_now, self.slept = False, False, time.time()
+
+    def _mine(self, read, frames):
+        """Listen a moment longer while she keeps talking: is it the voice she follows?"""
+        for n in range(14):  # at most 1.1 s; usually decided after 0.6 s
+            if n >= 4 and n % 2 == 0:
+                loud = [f for f in frames[-12:] if level(f) > 0.3 * self.near]
+                if len(loud) >= 8:
+                    score = float(self.who @ voice_id.embed(np.concatenate(loud).astype(np.float32) / 32768.0))
+                    if score > 0.26:
+                        return True
+                    if n >= 8:
+                        return False
+            c = read()[0]
+            self.vad(c)
+            frames.append(c)
+        return False
 
     def take(self, *a, **k):
         self.talking = k["direct"] and not k["wait"]  # an answer that is ready waits until the user has finished
@@ -435,10 +519,12 @@ class Ears(threading.Thread):
                     self.crowd = 1.0
                     spot = Guess(self.hear, np.concatenate(frames[start:]))
             if voiced and guess is None and pause > (0.3 if direct else 0.6):  # start reading the words during the pause, not after it
-                guess = Guess(self.read if direct else self.hear_wake, np.concatenate(frames))
-            if voiced and pause > 0.6 and guess and guess.ready() and (not direct or listen.finished(guess.out)):
-                break  # a whole sentence: answer straight away
-            if voiced and pause > 1.0 and (not direct or pause > (2.8 if listen.HANGING.search(guess.text() or "") else 1.6)):  # "and then, um...": leave time to think
+                guess = Guess(self.read if direct else self.hear_wake, np.concatenate(frames), self.over if direct else None)
+            if voiced and guess and direct and pause > 0.85:
+                guess.join()  # the laptop is busy: wait for the words here, or the next sentence would run into this one
+            if voiced and guess and guess.ready() and pause > (guess.patience() if direct else 0.6):
+                break
+            if voiced and not direct and pause > 1.0:
                 break
             if not voiced and heard > wait:
                 return
@@ -472,6 +558,8 @@ class Ears(threading.Thread):
                 if score < 0.28:
                     return
                 sure = True
+            elif self.who is None:  # nobody to follow yet (woken by a click): whoever speaks first
+                self.who = self._voice(audio)
         loud = audio * 32768
         if woke:
             sure = True

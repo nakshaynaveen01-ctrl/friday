@@ -20,7 +20,7 @@ PLAIN = set("canvas canvases fifty cloud clouds clown zen zenit's band bands wri
 SOUND = str.maketrans({"z": "s", "c": "k", "q": "k", "v": "w", "j": "g", "f": "p"})
 
 
-if all((Path.home() / ".cache/huggingface/hub" / f"models--{m}").exists() for m in ("istupakov--parakeet-tdt-0.6b-v3-onnx", "istupakov--silero-vad-onnx", "onnx-community--Kokoro-82M-v1.0-ONNX-timestamped")):
+if all((Path.home() / ".cache/huggingface/hub" / f"models--{m}").exists() for m in ("istupakov--parakeet-tdt-0.6b-v3-onnx", "istupakov--silero-vad-onnx", "onnx-community--Kokoro-82M-v1.0-ONNX-timestamped", "pipecat-ai--smart-turn-v3")):
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # everything is here already: no need to ask the internet at every start
 
 
@@ -123,11 +123,12 @@ class Listener:
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 4
+        opts.intra_op_num_threads = 8  # a fifth quicker than 4
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")  # don't keep the processor busy while waiting
         opts.enable_cpu_mem_arena = False
         opts.add_session_config_entry("session.x64quantprecision", "1")  # without this the small version of the model writes nonsense on this AMD chip
         self.model = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", quantization="int8", providers=["CPUExecutionProvider"], sess_options=opts)
+        self.timed = self.model.with_timestamps()
 
     def __call__(self, audio):
         for before, after in ((0.15, 0.35), (0.4, 0.6)):  # a very short word sometimes needs more silence around it
@@ -136,3 +137,19 @@ class Listener:
             if text and not re.search(r"[^\x00-ɏ -⃿]", text):
                 return fix_names(text)
         return ""
+
+    def where(self, audio, phrase):
+        """The piece of audio in which this phrase was said, without what others said before and after it. None if it isn't found."""
+        r = self.timed.recognize(closest(audio.astype(np.float32)), sample_rate=SR)
+        found = phrase.search(r.text or "")
+        if not found or not r.tokens:
+            return None
+        at, start, end = 0, None, None
+        for token, when in zip(r.tokens, r.timestamps):
+            if start is None and at + len(token) > found.start():
+                start = when
+            if at < found.end():
+                end = when
+            at += len(token)
+        cut = audio[int(max(start - 0.1, 0) * SR):int((end + 0.35) * SR)]
+        return cut if len(cut) > 0.6 * SR else None

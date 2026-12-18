@@ -151,6 +151,12 @@ def begin(said):
     _task = {"hwnd": h, "title": _plain(h), "said": said, "mouse": None}
 
 
+def no_effect():
+    """The last quiet press changed nothing."""
+    if _task and _task.get("pressed"):
+        _task.setdefault("dead", set()).add(_task["pressed"])
+
+
 def finish():
     global _task
     _task = None
@@ -326,7 +332,7 @@ def _visible(hwnd, iua, cache, secs=1.2):
 def _scan(hwnd):
     iua = auto.uiautomation._AutomationClient.instance().IUIAutomation
     cache = iua.CreateCacheRequest()
-    for p in (30005, 30003, 30001, 30019, 30045, 30008):
+    for p in (30005, 30003, 30001, 30019, 30045, 30008, 30086, 30079):
         cache.AddProperty(p)
     exe, began = _proc(hwnd)[1], time.time()
     if exe in _heavy and not u32.IsIconic(hwnd):
@@ -353,7 +359,7 @@ def _read(elements, hwnd):
             if r.right - r.left < 3 or r.bottom - r.top < 3 or not (name or kind == "edit"):
                 continue
             out.append({"name": name, "kind": kind, "x": (r.left + r.right) // 2, "y": (r.top + r.bottom) // 2,
-                        "secret": secret, "value": value, "el": e, "focus": bool(e.CachedHasKeyboardFocus), "hwnd": hwnd,
+                        "secret": secret, "value": value, "on": str(e.GetCachedPropertyValue(30086)) + str(e.GetCachedPropertyValue(30079)), "el": e, "focus": bool(e.CachedHasKeyboardFocus), "hwnd": hwnd,
                         "box": (r.left, r.top, r.right, r.bottom)})
         except Exception:
             continue
@@ -404,22 +410,22 @@ def _rect(hwnd):
 
 
 # ---- doing ----
-def _readback(label="Send"):
-    wrote = " ".join((_task or {}).get("typed", "").split())
-    return f'Sending "{wrote[:140]}" now, yes?' if wrote else f'Pressing {label[:40]} now, yes?'
+def _readback(label="Send", task=None):
+    wrote = " ".join((task or _task or {}).get("typed", "").split())
+    return f'Sending "{wrote[:300]}" now, yes?' if wrote else f'Pressing {label[:40]} now, yes?'
 
 
-def _judge(label, yes, kind=""):
+def _judge(label, yes, kind="", task=None):
     if kind == "link" and len(label) > 30:
         return  # a headline or search result, not an action button
     if NEVER.search(label):
         raise Blocked(f'"{label[:60]}" is one you press yourself. I don\'t pay, trade or delete.')
-    said = (_task or {}).get("said", "")
+    said = (task or _task or {}).get("said", "")
     if not yes and not TOLD.search(said):
         for button, asked in ASKS:
             if button.search(label) and not asked.search(said):
                 if asked.pattern.endswith(ALWAYS + ")"):
-                    raise NeedsYes(_readback(label))
+                    raise NeedsYes(_readback(label, task))
                 raise NeedsYes(f'Should I press "{label[:60]}"? You never mentioned it.')
 
 
@@ -574,10 +580,25 @@ def _element(i, quiet=False):
     return e
 
 
+def looks():
+    """A fingerprint of the window, to tell whether a click really did something."""
+    hwnd = target()
+    with _com():
+        try:
+            return hwnd, u32.GetForegroundWindow(), _title(hwnd), tuple((e["kind"], e["name"], e["value"], e["on"], e["focus"] and e["kind"] in ("edit", "combo")) for e in _scan(hwnd))
+        except Exception:
+            return None
+
+
 def click(element, double=False, right=False, yes=False):
     e = _element(element, quiet=True)
     _judge(e["name"], yes, e["kind"])
-    if not double and not right and _quiet(e) or not right and _post(e["hwnd"], e["x"], e["y"], double):
+    if _task:
+        _task["pressed"] = (e["name"], e["y"])
+    dead = (_task or {}).get("dead", set())  # pressed before in this task and nothing happened: now with the real mouse
+    if (e["name"], e["y"]) in dead:
+        pass
+    elif not double and not right and _quiet(e) or not right and _post(e["hwnd"], e["x"], e["y"], double):
         return f'Pressed "{e["name"][:60]}".'
     e = _element(element)
     _press_mouse(e["x"], e["y"], e["hwnd"], double, right)

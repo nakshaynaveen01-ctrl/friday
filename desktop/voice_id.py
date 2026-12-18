@@ -25,6 +25,34 @@ LINES = [
 ]
 
 
+USUAL = DATA / "usual_voice.npy"  # the voice that keeps saying "Hey Friday": numbers only, never audio, only on this PC
+
+
+def usual():
+    """The voice Friday mostly belongs to: the one Pookie taught her, or the one that woke her most."""
+    try:
+        if PRINT.exists():
+            return np.load(PRINT)
+        x = np.load(USUAL)
+    except (OSError, ValueError):
+        return None
+    alike = x @ x.T
+    best = int(np.argmax((alike > 0.4).sum(axis=1)))
+    group = x[alike[best] > 0.4]
+    if len(group) < 3:  # not sure yet who that is
+        return None
+    mean = group.mean(axis=0)
+    return mean / np.linalg.norm(mean)
+
+
+def woke_by(v):
+    try:
+        x = np.load(USUAL)[-19:]
+    except (OSError, ValueError):
+        x = np.zeros((0, len(v)), np.float32)
+    np.save(USUAL, np.vstack([x, v[None]]).astype(np.float32))
+
+
 def ensure_model():
     if MODEL.exists():
         return True
@@ -84,6 +112,7 @@ def enroll(clips):
 
 def forget():
     PRINT.unlink(missing_ok=True)
+    USUAL.unlink(missing_ok=True)
 
 
 def active():

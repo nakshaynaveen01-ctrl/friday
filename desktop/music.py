@@ -1,0 +1,297 @@
+"""Playing music and videos for real: find the right song, press its own Play button, and only say it plays once Windows hears it.
+
+Every sentence returned here is the truth about what happened, ready to be said out loud."""
+import difflib
+import os
+import re
+import time
+import urllib.parse
+import webbrowser
+
+import httpx
+
+import hands
+import sound
+from common import log
+
+BROWSERS = ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe")
+ANY = re.compile(r"^((me|us|a|an|some|any|the|my|good|nice|random|something|anything|other|another|song|songs|music|track|tracks|tune|tunes|spotify|playlist|playlists|from|on|in|of|for|please|one|it|background|app|"
+                 r"chill|whatever|you|like|i)\b\W*)*$", re.I)
+TAIL = re.compile(r"\W+((on|in|from|using|with|through)\W+(my |the |a )?(spotify|youtube|app|laptop|pc|computer|background|browser)(\W+(app|playlists?))?|for me|please|right now|now|bro|friday)\W*$", re.I)
+
+
+class Said(str):
+    """What really happened, to be spoken instead of a plain "Done"."""
+
+
+def _words(text):
+    return re.sub(r"[^\w]+", " ", str(text).lower()).split()
+
+
+def _like(want, name):
+    """How well a name fits what was asked, 0 to 1. Speech recognition misspells names, so close words count."""
+    w, n = _words(want), _words(name)
+    if not w or not n:
+        return 0.0
+    each = [max(difflib.SequenceMatcher(None, a, b).ratio() for b in n) for a in w]
+    return sum(x if x > 0.7 else 0 for x in each) / len(w)
+
+
+def clean(what):
+    what = " ".join(str(what or "").split()).strip(" .,!?\"'")
+    while True:
+        less = TAIL.sub("", what).strip(" .,!?\"'")
+        if less == what:
+            break
+        what = less
+    what = re.sub(r"^(me|us)\s+", "", what, flags=re.I)
+    what = re.sub(r"^((the|a|an|some|my)\s+)?(song|songs|track|music|video|playlist)\s+(called|named|by|from|of)\s+", "", what, flags=re.I)
+    m = re.search(r"\b(?:on|from|in|of) (?:my |the )?(.+) playlists?$", what, re.I)  # "a Hindi song on my Telugu and Hindi playlist"
+    what = m[1] if m else what
+    return "" if ANY.match(what) or not what else what
+
+
+def audible(exe, secs=0.5):
+    """Is this program making sound? None when Windows can't say."""
+    got = sound.heard(secs)
+    return None if got is None else any(k in got for k in ((exe,) if isinstance(exe, str) else exe))
+
+
+def _wait(check, secs):
+    end = time.time() + secs
+    while True:
+        got = check()
+        if got or time.time() > end:
+            return got
+        time.sleep(0.15)
+
+
+# ---- Spotify ----
+def _spotify():
+    return next((w[0] for w in hands.windows() if w[2] == "spotify.exe"), 0)
+
+
+def _scan(h):
+    with hands._com():
+        try:
+            return hands._scan(h)
+        except Exception:
+            return []
+
+
+def _now(h):
+    """What the player says is on, from the window's title: 'Artist - Song' while playing, the app's name while paused."""
+    t = hands._title(h)
+    return "" if re.match(r"(spotify( free| premium)?|)$", t, re.I) else t
+
+
+def _nice(now):
+    artist, _, name = now.partition(" - ")
+    return f"{name} by {artist}" if name else now
+
+
+def _bar(found, word):
+    """The player bar's own button: it sits right after Previous."""
+    for i, e in enumerate(found):
+        if e["name"] == "Previous":
+            return next((x for x in found[i + 1:i + 3] if x["name"] == word), None)
+
+
+def _press(h, find, works, secs=5):
+    """Press a button and check it worked. Three ways, from the quietest to a real mouse click."""
+    for way in ("quiet", "page", "mouse"):
+        e = find(_scan(h))
+        if not e:  # it turned into Pause: it may just need a moment to load
+            return bool(_wait(works, 4))
+        try:
+            if way == "quiet":
+                hands._quiet(e)
+            elif way == "page":
+                hands._post(h, e["x"], e["y"])
+            elif hands._focus(h):
+                time.sleep(0.3)
+                e = find(_scan(h)) or e
+                hands._hands_off()
+                hands._press_mouse(e["x"], e["y"], h)
+        except hands.Busy:
+            raise
+        except ValueError:
+            pass
+        if _wait(works, secs if way != "quiet" else 3.5):
+            log.info("play: worked (%s)", way)
+            return True
+        log.info("play: no sound after the %s press", way)
+    return False
+
+
+def _best(found, want, playlist):
+    """The Play button that belongs to what was asked, and its name."""
+    songs = [e for e in found if e["kind"] == "button" and re.match(r"Play .+", e["name"])]
+    if playlist:
+        songs = [e for e in songs if " by " not in e["name"]] or songs
+    else:
+        songs = [e for e in songs if " by " in e["name"]] or songs
+    want = re.sub(r"\b(song|songs|playlist|album|the|by)\b", " ", want, flags=re.I)
+    scored = [(_like(want, e["name"][5:]), -i, e) for i, e in enumerate(songs)]
+    top = max(scored, key=lambda s: (round(s[0], 1), s[1]), default=None)  # equally good: Spotify's own first choice
+    return (top[2], top[0]) if top else (None, 0)
+
+
+def _spotify_play(want, playlist):
+    front, h = hands.u32.GetForegroundWindow(), _spotify()
+    if not h:
+        if not hands.find_app("Spotify", exact=True):
+            return None
+        hands.open_app("Spotify")
+        h = _wait(_spotify, 10)
+        if not h:
+            return Said("Spotify didn't open, so nothing is playing.")
+        _wait(lambda: len(_scan(h)) > 30, 10)
+    small = hands.u32.IsIconic(h)
+    if small:
+        hands.u32.ShowWindow(h, 4)  # its buttons only answer while it isn't minimised
+        time.sleep(0.4)
+    try:
+        return _spotify_do(h, want, playlist)
+    finally:
+        if small:
+            hands.u32.ShowWindow(h, 7)
+        if front and front != h and hands.u32.GetForegroundWindow() == h:
+            hands._focus(front)
+
+
+def _spotify_do(h, want, playlist):
+    on = lambda: bool(_now(h)) and audible("spotify.exe", 0.4) is not False  # noqa: E731
+    if not want:
+        if on():
+            return Said(f"{_nice(_now(h))} is already playing.")
+        find = lambda f: None if _bar(f, "Pause") else _bar(f, "Play") or next((e for e in f if e["kind"] == "button" and re.match(r"Play\b", e["name"])), None)  # noqa: E731
+        if _press(h, find, on):
+            return Said(f"Playing {_nice(_now(h))}.")
+        return _no_sound(h)
+
+    if on() and not playlist and _like(want, _now(h)) >= 0.85:
+        return Said(f"{_nice(_now(h))} is already playing.")
+    was, name = _now(h), ""
+
+    # their own playlists and albums first: they are in the list on the left
+    mine = [(_like(re.sub(r"\b(playlist|my|the|songs?)\b", " ", want, flags=re.I), e["name"].split(" Playlist •")[0]), e) for e in _scan(h) if e["kind"] == "button" and " Playlist •" in e["name"]]
+    top = max(mine, key=lambda m: m[0], default=(0, None))
+    if top[1] and top[0] >= (0.6 if playlist else 0.95) and (playlist or len(_words(want)) > 1):
+        name = top[1]["name"].split(" Playlist •")[0].removesuffix(" Pinned").strip()
+        hands._quiet(top[1])
+        button = lambda f: next((e for e in f if e["name"] == f"Play {name}" and e["kind"] == "button"), None)  # noqa: E731
+        paused = lambda f: next((e for e in f if e["name"] == f"Pause {name}"), None)  # noqa: E731
+        _wait(lambda: button(_scan(h)) or paused(_scan(h)), 5)
+        if paused(_scan(h)) and on():
+            return Said(f"Your {name} playlist is already playing.")
+        if button(_scan(h)):
+            if _press(h, button, lambda: on() and (paused(_scan(h)) or _now(h) != was)):
+                return Said(f"Playing your {name} playlist. First up, {_nice(_now(h))}.")
+            return _no_sound(h)
+
+    before = [e["name"] for e in _scan(h)]
+    os.startfile("spotify:search:" + urllib.parse.quote(want))
+
+    def results():
+        f = _scan(h)
+        box = next((e["value"] for e in f if e["name"] == "What do you want to play?"), "")
+        ready = sum(bool(re.match(r"(Play|Pause) .+ by .+", e["name"])) for e in f) >= 2
+        return f if ready and ([e["name"] for e in f] != before or _words(box) == _words(want)) else None
+    if _wait(results, 8):
+        time.sleep(0.4)  # the rows arrive one after another
+    button, score = _best(_scan(h), want, playlist)
+    if not button or score < 0.4:
+        return Said(f"I couldn't find {want} on Spotify, so nothing new is playing.")
+    name = button["name"][5:]
+    title = name.rsplit(" by ", 1)[0]
+    right = (lambda: on() and _now(h) != was) if playlist else (lambda: on() and (_like(title, _now(h)) >= 0.6 or re.match(r"advertisement", _now(h), re.I)))
+    if _press(h, lambda f: next((e for e in f if e["name"] == button["name"]), None), right):
+        return Said(f"There's an ad first, then {name}." if re.match(r"advertisement", _now(h), re.I) else f"Playing {name}.")
+    return _no_sound(h)
+
+
+def _no_sound(h):
+    if _now(h) and audible("spotify.exe", 1) is False:
+        return Said("Spotify says it's playing, but no sound is coming out of the laptop. It may be playing on another device.")
+    return Said("I pressed Play in Spotify, but it didn't start. Nothing new is playing.")
+
+
+# ---- YouTube ----
+def _first_video(want):
+    r = httpx.get("https://www.youtube.com/results", params={"search_query": want}, timeout=8, follow_redirects=True,
+                  headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36", "Accept-Language": "en"})
+    m = re.search(r'"videoRenderer":\{"videoId":"([\w-]{11})".*?"title":\{"runs":\[\{"text":"((?:[^"\\]|\\.)*)"', r.text)
+    return (m[1], m[2].encode().decode("unicode_escape", "ignore") if "\\" in m[2] else m[2]) if m else (None, "")
+
+
+def _tab():
+    """The browser window whose front tab is a video."""
+    return next((w[0] for w in hands.windows() if w[2] in BROWSERS and re.search(r"youtube|netflix|prime video|vimeo|spotify", w[1], re.I)), 0)
+
+
+def _video_button(f):
+    return next((e for e in f if e["kind"] == "button" and re.match(r"play\b(?!.*(next|all|list))", e["name"], re.I)), None)
+
+
+def _youtube_play(want):
+    try:
+        vid, title = _first_video(want)
+    except Exception:
+        return Said("I couldn't reach YouTube, so nothing is playing.")
+    if not vid:
+        return Said(f"I couldn't find {want} on YouTube.")
+    h = _spotify()
+    if h and _now(h) and audible("spotify.exe", 0.3):  # two songs at once helps nobody
+        hands.press_keys("playpause")
+    webbrowser.open(f"https://www.youtube.com/watch?v={vid}")
+    ok = lambda: audible(BROWSERS, 0.4)  # noqa: E731
+    if _wait(ok, 9) or _tab() and _press(_tab(), _video_button, ok):
+        return Said(f"Playing {re.sub(r'[|(].*', '', title).strip() or want}.")
+    return Said("The video is open, but I can't hear it yet. It may need one click on the page.")
+
+
+# ---- what Friday calls ----
+def play(what="", where="", said=""):
+    both = f"{what} {where} {said}".lower()
+    want = clean(what)
+    if "youtube" in both or re.search(r"\bvideo\b", both) and "spotify" not in both:
+        if want:
+            return _youtube_play(want)
+        return resume()
+    out = _spotify_play(want, bool(re.search(r"\bplaylist\b", both)))
+    return out or (_youtube_play(want) if want else Said("What should I play?"))
+
+
+def resume():
+    """'Play it': start what is on pause. Never switches off what is already playing."""
+    if sound.heard(0.5):
+        return Said("It's already playing.")
+    hands.press_keys("playpause")
+    if _wait(lambda: sound.heard(0.4), 2.5):
+        return Said("Playing.")
+    h = _tab()
+    if h and _press(h, _video_button, lambda: audible(BROWSERS, 0.4), 3):
+        return Said("Playing.")
+    if _spotify():
+        return _spotify_play("", False)
+    raise hands.Unsure("play")
+
+
+def pause():
+    if sound.heard(0.5) == {}:
+        return Said("Nothing is playing.")
+    for _ in range(2):
+        hands.press_keys("playpause")
+        if _wait(lambda: sound.heard(0.4) in ({}, None), 2):
+            return Said("Paused.")
+    return Said("I pressed pause, but something is still making sound.")
+
+
+def skip(key):
+    h = _spotify()
+    was = _now(h) if h else ""
+    hands.press_keys(key)
+    if was and _wait(lambda: _now(h) not in ("", was), 3):
+        return Said(f"{_nice(_now(h))}.")
+    return Said("That didn't change the song." if was else "Skipped.")

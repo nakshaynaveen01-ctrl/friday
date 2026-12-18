@@ -1,13 +1,24 @@
 """Shared paths, settings and the keys Friday already has in .env."""
+import ctypes
 import json
 import logging
 import logging.handlers
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "memory" / "desktop"  # git-ignored: settings, voiceprint, log
 DATA.mkdir(parents=True, exist_ok=True)
 SR = 16000
+GPU = Path(__file__).resolve().parent / ".venv" / "gpu"  # Microsoft's onnxruntime-webgpu: the same engine, and it can use the graphics chip too
+if GPU.is_dir() and "onnxruntime" not in sys.modules:
+    sys.path.insert(0, str(GPU))
+
+
+def plugged_in():
+    """On the battery the graphics chip stays asleep."""
+    power = (ctypes.c_ubyte * 12)()
+    return bool(ctypes.windll.kernel32.GetSystemPowerStatus(power)) and power[0] == 1
 
 log = logging.getLogger("friday")
 log.setLevel(logging.INFO)

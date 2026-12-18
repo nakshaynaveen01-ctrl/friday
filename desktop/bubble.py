@@ -12,7 +12,9 @@ import threading
 import time
 import tkinter as tk
 
-from common import DATA, SETTINGS, log, save_settings
+import httpx
+
+from common import DATA, ENV, SETTINGS, log, save_settings
 
 
 def guard():
@@ -52,6 +54,7 @@ from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops  # noqa: E402
 
+ABOUT_IT = re.compile(r"^\W*(no+|nope|not (that|this|the|there)|instead|also|and (also|then)|actually|wait|i mean|i meant|the other|wrong|faster|hurry|yes|yeah|use|with|without|in (the )?(brave|chrome|edge))\b", re.I)
 LEARN_ME = re.compile(r"\b(learn|remember|recogni[sz]e|save|only listen to|only obey) (only )?my voice\b|\bonly (listen to|obey) me\b", re.I)
 GREETINGS = ["Yes, Pookie?", "I'm up.", "Here, Pookie.", "Listening."]
 FILLERS = ["One sec.", "Let me check.", "On it."]
@@ -79,9 +82,12 @@ class App:
         self.mouth = Mouth(self._spoken, GREETINGS + FILLERS)
         self.agent, self.ears = Agent(self), Ears(self)
         self.jobs, self.later = Jobs(self, self._worker), []
+        self.todo, self.turn = [], threading.Lock()  # tasks waiting for their turn
         self.mouth.hold = lambda: self.ears.talking
         self.ears.start()
         threading.Thread(target=hands.load_apps, daemon=True).start()
+        threading.Thread(target=self._reminders, daemon=True).start()
+        threading.Thread(target=self._phone, daemon=True).start()
         self._tick()
 
     # ---- called from other threads ----
@@ -119,6 +125,7 @@ class App:
             self.mouth.stop()
             self.agent.stop()
             self.agent.extra.clear()
+            self.todo.clear()
             self.agent.handed = False
             self.ui.put(self.captions.clear)
             if stops(text):
@@ -142,9 +149,12 @@ class App:
         elif START.search(text) and len(text.split()) > 4 and not self.agent.busy:
             self.mouth.stop()
             self.mouth.say(self.start_job(text))
-        elif self.agent.busy:
-            self.agent.extra.append(text)
-            self.note(f"“{text[:60]}”")
+        elif self.agent.busy:  # she is working on something: that goes on, and so does the conversation
+            if ABOUT_IT.search(text):
+                self.agent.extra.append(text)  # "no, the other one", "and also..."
+                self.note(f"“{text[:60]}”")
+            else:
+                threading.Thread(target=self._meanwhile, args=(text, sure), daemon=True).start()
         else:
             self.mouth.stop()
             self.agent.busy = True
@@ -153,12 +163,41 @@ class App:
             self.note(f"“{text[:60]}”")
             threading.Thread(target=self._do, args=(text, sure), daemon=True).start()
 
+    def _meanwhile(self, text, sure):
+        """Said while a task runs: talk is answered at once, another task waits for its turn."""
+        answer = self.agent.aside(text)
+        if answer is None:
+            self.todo.append((text, sure))
+            log.info("another task is waiting (%d)", len(self.todo))
+            self.mouth.say(random.choice(("Okay, that's next.", "Got it, right after this.", "Sure, next.")))
+            if not self.agent.busy:
+                self._next()
+        elif answer and "not for me" not in answer.lower():
+            self.mouth.say(answer)
+
+    def _next(self):
+        with self.turn:
+            if self.agent.busy or not self.todo:
+                return
+            text, sure = self.todo.pop(0)
+            self.agent.busy = True
+        self._do(text, sure)
+
     def _do(self, text, sure=True):
+        try:
+            self._one(text, sure)
+        finally:
+            self.agent.busy = False
+        self._next()
+
+    def _one(self, text, sure=True):
         plan = None if self.pending or self.agent.handed else quick.steps(text)
         if not plan:
             return self.agent.run(text, sure=sure)
         began, did, last = time.time(), [], ""
         self.agent.stop_flag = False
+        waiting = threading.Timer(1.8, self.filler)  # finding a song takes a few seconds: never a silence
+        waiting.start()
         try:
             hands.begin(text)
             for n, (say, act, opens) in enumerate(plan):
@@ -183,13 +222,16 @@ class App:
                             self.mouth.say("Okay, left it.")
                             return
                         out = act(yes=True)
-                    last = str(out or "")
+                    last = out if isinstance(out, str) else str(out or "")
                     if n < len(plan) - 1:
                         hands.adopt(opens)
                         hands.settle()
                         hands.adopt(opens)
                 did.append(last or say)
-            if not plan[-1][0]:
+            waiting.cancel()
+            if isinstance(last, quick.music.Said):  # what really happened, checked
+                self.mouth.say(last)
+            elif not plan[-1][0]:
                 self.mouth.say(random.choice(("Done.", "There.", "Okay, done.", "Yep, done.")))
             log.info("quick command took %.1f s", time.time() - began)
         except hands.Unsure:  # no single clear match: the model looks at the screen
@@ -202,6 +244,7 @@ class App:
             self.mouth.say(str(e)[:150] if isinstance(e, (hands.Blocked, ValueError)) else "You're using the mouse, so I stopped." if isinstance(e, hands.Busy)
                            else "That didn't work, Pookie.")
         finally:
+            waiting.cancel()
             hands.finish()
             self.agent.busy = False
             if did:
@@ -242,10 +285,59 @@ class App:
     def job_done(self, job):
         self.agent.history = (self.agent.history + [{"role": "assistant", "content": f"(Background job finished: {job.name})\n{job.result[:2500]}"}])[-12:]
         self._notice("Finished. Say “show me”." if job.state == "done" else "Got stuck on that job. Say “show me”.")
+        if job.phone:
+            self._say_phone((("Done, Pookie.\n" if job.state == "done" else "Got stuck, Pookie.\n") + job.result)[:1400])
+
+    def _cloud(self, path, body=None):
+        """The online copy (where WhatsApp lands). Same passcode; only this laptop's orb says it's a job."""
+        base = (ENV.get("FRIDAY_URL") or "").rstrip("/")
+        if not base.startswith("https://"):
+            return None
+        r = httpx.post(base + path, json=body or {}, timeout=15, headers={"x-friday-passcode": ENV.get("FRIDAY_PASSCODE", ""), "x-friday-job": "1"})
+        return r.json() if r.status_code == 200 else None
+
+    def _phone(self):
+        """Tasks Pookie texted from her phone ("pc open my downloads") start as background jobs; the result goes back to her WhatsApp."""
+        while True:
+            time.sleep(15)
+            try:
+                got = self._cloud("/api/pc/take")
+            except (httpx.HTTPError, ValueError):
+                continue
+            for task in (got or {}).get("tasks", [])[:2]:
+                problem = self.start_job(task)
+                self.ui.put(lambda t=task: self.note("From your phone: " + t[:60], 8))
+                if self.jobs.all and not self.jobs.all[-1].phone and self.jobs.all[-1].goal == task:
+                    self.jobs.all[-1].phone = True
+                if problem and "already" in problem:
+                    self._say_phone("I'm busy with two jobs on the laptop, Pookie. Send it again in a bit.")
+
+    def _say_phone(self, text):
+        try:
+            self._cloud("/api/pc/say", {"text": text})
+        except (httpx.HTTPError, ValueError):
+            log.info("couldn't text the phone")
+
+    def _reminders(self):
+        """Reminders wait in the server's file until the orb is there to say them."""
+        while True:
+            time.sleep(20)
+            if self.full or self.pending or self.agent.busy or self.mouth.speaking:
+                continue
+            try:
+                r = httpx.post(f"http://127.0.0.1:{ENV.get('PORT') or 4321}/api/due", timeout=10, headers={"x-friday-passcode": ENV.get("FRIDAY_PASSCODE", ""), "x-friday-job": "1"})
+                due = r.json().get("due", []) if r.status_code == 200 else []
+            except (httpx.HTTPError, ValueError):
+                continue
+            if due:
+                self.note("Reminder: " + " / ".join(due), 60)
+                self.mouth.say("Reminder, Pookie. " + ". ".join(due))
 
     def job_asks(self, job):
         """A step that goes out to someone needs Pookie's yes. No answer means the job simply waits."""
         def run():
+            if job.phone:
+                self._say_phone(f"Needs your yes on the laptop, Pookie: {job.question}")
             end = time.time() + 600
             while (self.pending or self.agent.busy or self.mouth.speaking or self.full) and time.time() < end:
                 time.sleep(0.3)

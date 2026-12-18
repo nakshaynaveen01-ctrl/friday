@@ -167,6 +167,7 @@ BROWSER = Browser()
 class Web:
     def __init__(self):
         self.ws, self.n, self.hwnd, self.items, self.seen_links, self.said, self.on_show = None, 0, 0, [], set(), "", False
+        self.typed, self.wrote, self.private = None, [], False  # private: this job has read mail or files
         self.http, self.exa, self.talk = httpx.Client(timeout=12), "", threading.RLock()
 
     # ---- plumbing ----
@@ -238,6 +239,10 @@ class Web:
         named = host in self.said or (len(host.split(".")[0]) > 2 and host.split(".")[0] in self.said.replace(" ", ""))
         if not yes and url not in self.seen_links and not (known or named) and len(p.query) > 120:
             raise NeedsYes(f"Should I look at {host}? The address carries a lot of extra text.")
+        if not yes and self.private and url not in self.seen_links and len(host) + len(p.path) + len(p.query) + len(p.fragment) > 110:
+            # after reading mail or files: a made-up long address is how a bad page would carry that text away
+            raise NeedsYes(f"Should I open a long address on {host}? I've read your own things for this, and it could carry some of them.")
+        self.typed, self.wrote = None, []
         self._start()
         self._cmd("Page.navigate", url=url)
         self._settle()
@@ -301,7 +306,7 @@ class Web:
 
     def click(self, element, double=False, right=False, yes=False):
         e, at = self._item(element)
-        _judge(e["name"], yes, e["kind"])
+        _judge(e["name"], yes, e["kind"], self._task())
         self._press(at)
         self._settle(5)
         return f'Clicked "{e["name"][:60]}".'
@@ -319,7 +324,13 @@ class Web:
             self._js(f"(() => {{ const e = window.__f[{element}]; e.select ? e.select() : 0; }})()")
         self._cmd("Input.insertText", text=str(text)[:3000])
         self.typed = e
+        if str(text) not in self.wrote:
+            self.wrote.append(str(text))  # read back before anything is sent
         return "Typed it."
+
+    def _task(self):
+        """What was asked and what was typed, from this job and not from whatever runs on the screen."""
+        return {"said": self.said, "typed": " / ".join(self.wrote)[-400:]}
 
     def press_keys(self, keys, times=1, yes=False):
         keys = str(keys).lower().replace("return", "enter")
@@ -330,6 +341,9 @@ class Web:
             return "Went back."
         if keys not in codes:
             raise ValueError("In the background I can press enter, tab, escape, pagedown or alt+left (back).")
+        e = self.typed
+        if keys == "enter" and not yes and e and not (e.get("search") or hands.SEARCH_BOX.search(e["name"])) and not hands.TOLD.search(self.said):
+            raise NeedsYes(hands._readback("Enter", self._task()))
         name, code, char = codes[keys]
         self._cmd("Input.dispatchKeyEvent", type="keyDown", key=name, code=name, windowsVirtualKeyCode=code, **({"text": char} if char else {}))
         self._cmd("Input.dispatchKeyEvent", type="keyUp", key=name, code=name, windowsVirtualKeyCode=code)

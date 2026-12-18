@@ -84,7 +84,7 @@ class Memory:
         old, asked = "\n".join("- " + h for h in self.data["habits"]) or "(empty)", "\n".join(self.data["asked"])
         text = ask([{"role": "system", "content": STUDY}, {"role": "user", "content": f"PROFILE NOW:\n{old}\n\nLATEST REQUESTS:\n{asked}"}])
         lines = [m.strip()[:160] for m in re.findall(r"^\s*[-*•]\s+(.+)$", text or "", re.M)]
-        lines = [x for x in lines if not PRIVATE.search(x) and not _POWER.search(x)][:10]
+        lines = [x for x in lines if not PRIVATE.search(x) and not _POWER.search(x) and "creator" not in x.lower()][:10]
         if lines:
             with self.lock:
                 self.data["habits"], self.data["new"] = lines, 0
