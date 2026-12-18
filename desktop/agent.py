@@ -447,6 +447,10 @@ class Agent:
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
             err = type(e).__name__
         r["rest"], r["err"] = time.time() + (20 if err == "429" else 3 if err == "ConnectError" else 60), err
+        if err in ("ConnectError", "ConnectTimeout") and "127.0.0.1" in r["url"]:  # the local server isn't running: every model on it is out, and stays out for a while
+            for other in self.routes:
+                if other["url"] == r["url"]:
+                    other["rest"] = max(other["rest"], time.time() + 90)
         log.warning("%s: %s after %.1f s", r["model"], err, time.time() - began)
         return None
 
