@@ -91,21 +91,37 @@ class Memory:
                 self._save()
             log.info("studied %d requests, %d habits", len(self.data["asked"]), len(lines))
 
-    def worked(self, request, steps, seconds):
-        """Keep the shortest way that worked."""
-        if not 2 <= len(steps) <= 14 or len(_words(request)) < 2:
+    def worked(self, request, steps, seconds, replay=None):
+        """Keep the shortest way that worked. `replay`: the same steps as plain actions (names and words only), when every one can be done again without a model."""
+        if not 1 <= len(steps) <= 14 or len(_words(request)) < 2 or (len(steps) == 1 and not replay):
             return
         with self.lock:
             same = next((r for r in self.data["recipes"] if self._like(request, r["ask"]) > 0.8), None)
             if same and len(same["steps"]) <= len(steps):
                 same["used"] = time.time()
+                if replay and not same.get("replay") and len(replay) == len(same["steps"]) and _words(request) == _words(same["ask"]):
+                    same["replay"] = replay
                 self.newest = same
             else:
                 if same:
                     self.data["recipes"].remove(same)
-                self.newest = {"ask": request[:160], "steps": steps, "took": round(seconds, 1), "used": time.time()}
+                self.newest = {"ask": request[:160], "steps": steps, "took": round(seconds, 1), "used": time.time(), **({"replay": replay} if replay else {})}
                 self.data["recipes"] = sorted(self.data["recipes"], key=lambda r: r["used"])[-119:] + [self.newest]
             self._save()
+
+    def replay_for(self, request):
+        """The saved plain actions for exactly this request (same words, nothing added), or None."""
+        want = _words(request)
+        with self.lock:
+            return next((r for r in self.data["recipes"] if r.get("replay") and want and _words(r["ask"]) == want), None)
+
+    def drop_replay(self, request):
+        """The saved actions failed: forget them (the words of how it went stay as a hint)."""
+        r = self.replay_for(request)
+        if r:
+            with self.lock:
+                r.pop("replay", None)
+                self._save()
 
     def was_wrong(self):
         with self.lock:

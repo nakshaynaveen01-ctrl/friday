@@ -73,7 +73,7 @@ KNOWN_HOSTS = ("google.com", "google.co.in", "youtube.com", "gmail.com", "wikipe
 KINDS = {50000: "button", 50002: "checkbox", 50003: "combo", 50004: "edit", 50005: "link", 50007: "item", 50011: "menuitem",
          50013: "radio", 50019: "tab", 50020: "text", 50024: "treeitem", 50029: "dataitem", 50030: "document", 50031: "splitbutton"}
 VK = {"enter": 13, "tab": 9, "esc": 27, "escape": 27, "space": 32, "backspace": 8, "delete": 46, "home": 36, "end": 35, "pageup": 33,
-      "pagedown": 34, "left": 37, "up": 38, "right": 39, "down": 40, "ctrl": 17, "shift": 16, "alt": 18, "win": 91, "f5": 116, "f11": 122,
+      "pagedown": 34, "left": 37, "up": 38, "right": 39, "down": 40, "ctrl": 17, "shift": 16, "alt": 18, "win": 91, "f5": 116, "f11": 122, "plus": 187, "minus": 189,
       "volumeup": 175, "volumedown": 174, "volumemute": 173, "playpause": 179, "nexttrack": 176, "prevtrack": 177}
 MEDIA = {"volumeup", "volumedown", "volumemute", "playpause", "nexttrack", "prevtrack"}
 OK_WIN = {"win+d", "win+left", "win+right", "win+up", "win+down", "win+tab"}

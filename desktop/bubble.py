@@ -168,7 +168,7 @@ class App:
         if self.pending or self.agent.busy or self.agent.handed or stops(text) or CANCEL.match(text) or YES.match(text) or NO.match(text) or len(text.split()) < 3:
             return
         try:
-            if quick.steps(text):
+            if quick.steps(text) or self.agent.memory.replay_for(text):
                 return
         except Exception:
             return
@@ -203,6 +203,10 @@ class App:
 
     def _one(self, text, sure=True):
         plan = None if self.pending or self.agent.handed else quick.steps(text)
+        replayed = False
+        if not plan and not self.pending and not self.agent.handed:
+            plan = self.agent.replay_plan(text)  # done this exact thing before: the same steps again, no model
+            replayed = bool(plan)
         if not plan:
             return self.agent.run(text, sure=sure)
         began, did, last = time.time(), [], ""
@@ -247,11 +251,19 @@ class App:
             log.info("quick command took %.1f s", time.time() - began)
         except hands.Unsure:  # no single clear match: the model looks at the screen
             hands.finish()
+            if replayed:
+                self.agent.memory.drop_replay(text)
             log.info("quick command handed on after %.1f s", time.time() - began)
             done, did = did, []  # the agent remembers the whole request itself
             self.agent.run(text, done)
         except Exception as e:
             log.info("quick command failed: %s", type(e).__name__)
+            if replayed and not isinstance(e, (hands.Blocked, hands.Busy, hands.NeedsYes)):  # the screen has changed since: forget the shortcut, let the model do it
+                self.agent.memory.drop_replay(text)
+                hands.finish()
+                did = []
+                self.agent.run(text, sure=sure)
+                return
             self.mouth.say(str(e)[:150] if isinstance(e, (hands.Blocked, ValueError)) else "You're using the mouse, so I stopped." if isinstance(e, hands.Busy)
                            else "That didn't work, Pookie.")
         finally:

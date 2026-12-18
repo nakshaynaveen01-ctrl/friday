@@ -22,6 +22,9 @@ from common import ENV, ROOT, log
 from learn import TEACH, WRONG, Memory
 from web import Web
 
+# What can be done again later without asking a model: only things named in words, on the real screen. Typed text, music, files and the background browser never.
+REPLAY = {"click": ("name",), "open_app": ("name",), "open_url": ("url",), "press_keys": ("keys", "times"), "scroll": ("direction", "amount"),
+          "switch_window": ("name",), "search_web": ("query", "site")}
 HANDS = {"click": hands.click, "click_at": hands.click_at, "type_text": hands.type_text, "press_keys": hands.press_keys,
          "scroll": hands.scroll, "switch_window": hands.switch_window, "open_app": hands.open_app, "open_url": hands.open_url,
          "search_web": hands.search_web}
@@ -650,6 +653,27 @@ class Agent:
         parts = re.split(r"(?<=[.!?])\s*(?=[A-Z\u00c0-\u024f])", re.sub(r"[*_#`]+", "", answer))  # some models go on and on: four sentences is plenty out loud
         return self._plain_end(" ".join(p.strip() for p in (parts[:60] if LONG.search(text) else parts[:4])))
 
+    def replay_plan(self, text):
+        """The steps that worked for exactly this request before, ready to run with no model: [(say, act, opens)], or None."""
+        r = self.memory.replay_for(text)
+        if not r:
+            return None
+        out = []
+        for st in r["replay"]:
+            a, n = st["a"], st["n"]
+            act = {"click": lambda yes=False, a=a: hands.click_named(a["name"], yes=yes),
+                   "open_app": lambda yes=False, a=a: hands.open_app(a["name"]),
+                   "open_url": lambda yes=False, a=a: hands.open_url(a["url"], yes=yes),
+                   "press_keys": lambda yes=False, a=a: hands.press_keys(a["keys"], a.get("times", 1), yes=yes),
+                   "scroll": lambda yes=False, a=a: hands.scroll(a.get("direction", "down"), a.get("amount", 5)),
+                   "switch_window": lambda yes=False, a=a: hands.switch_window(a["name"]),
+                   "search_web": lambda yes=False, a=a: hands.search_web(a["query"], a.get("site", "google"))}.get(n)
+            if not act:
+                return None
+            out.append(("", act, n in ("open_app", "open_url", "switch_window")))
+        self.memory.newest = r  # "no, wrong" takes it away again
+        return out
+
     def _opening(self, text, did=(), look=""):
         return [{"role": "system", "content": PROMPT + time.strftime("\nNow: %A %d %B %Y, %H:%M.") + knows.about(text) + self.memory.hints(text) + self._news(text)}, *self.history[-6:],
                 {"role": "user", "content": f"{text}\n\n[Active window: {hands.active_title()}]"
@@ -713,6 +737,7 @@ class Agent:
         msgs = self._opening(text, did, look)
         began, end, bad, steps = time.time(), time.time() + 240, 0, []
         copied, warned, acted = "", 0, bool(did)
+        replay, replayable = [], not did
         for _step in range(30):
             self._check()
             if time.time() > end:
@@ -727,7 +752,7 @@ class Agent:
             calls = msg.get("tool_calls") or []
             if not calls:
                 if steps and not bad:
-                    self.memory.worked(text, steps, time.time() - began)
+                    self.memory.worked(text, steps, time.time() - began, replay if replayable and len(replay) == len(steps) else None)
                 answer = msg["content"].strip()
                 if COPIED.search(answer) and len(answer) > 450:  # a whole prompt is for pasting, not for reading out
                     if not copied:
@@ -774,6 +799,7 @@ class Agent:
                 if done and (not steps and TWO_THINGS.search(said) or PLAYING.search(done) or name in ("open_app", "switch_window", "open_url") and not OPEN_ONLY.search(said)):
                     done = ""  # two things were asked and this is only the first: look before saying it is done
                 copied = str(args.get("text", "")) if name == "copy_text" else copied
+                raw = dict(args)
                 before = hands.looks() if name == "click" and not self.on_web and n == len(calls) - 1 else None
                 result, pic = self._do(name, args, said, last=n == len(calls) - 1, finish=bool(done))
                 if name == "play" and isinstance(result, music.Said):
@@ -793,8 +819,12 @@ class Agent:
                 if not result.startswith(("Not allowed", "That failed", "The user said no", "Unknown", "Nothing on the screen changed", "There's no app", "No open window")) and name not in LOOKS:
                     acted = True
                     steps.append(self._recipe(name, args))
+                    if replayable and not self.on_web and name in REPLAY and raw.get(REPLAY[name][0]) and (name not in ("open_url", "search_web") or raw.get("show")):
+                        replay.append({"n": name, "a": {k: raw[k] for k in REPLAY[name] if raw.get(k) is not None}})
+                    else:
+                        replayable = False
                 if done and not self.on_web and not self.extra and not result.startswith(("Not allowed", "That failed", "The user said no", "Unknown", "Typed it, but", "No open", "There's no")):
-                    self.memory.worked(text, steps, time.time() - began)
+                    self.memory.worked(text, steps, time.time() - began, replay if replayable and len(replay) == len(steps) else None)
                     return done
                 bad = bad + 1 if result.startswith(("Not allowed", "That failed", "The user said no")) else 0
                 if bad >= 4:

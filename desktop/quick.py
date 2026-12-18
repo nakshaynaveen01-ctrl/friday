@@ -20,16 +20,38 @@ POLITE = re.compile(r"\b(please|pls|bro|friday|for me|right now|can you|could yo
 
 
 NTH = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4}
-VERB = r"(?:click|press|tap|hit|type|open|launch|go to|scroll|play|pause|select|choose)"
+VERB = r"(?:click|press|tap|hit|type|open|launch|go to|scroll|play|pause|select|choose|copy|paste|cut|undo|redo|save|find|close|refresh|reload|zoom|minimi[sz]e|maximi[sz]e|go back|go forward|next tab|previous tab)"
 BACK = {"go back": "Back", "go forward": "Forward", "refresh": "Reload", "reload": "Reload", "refresh the page": "Reload", "reload the page": "Reload",
         "open a new tab": "New Tab", "new tab": "New Tab"}
+
+# Keyboard shortcuts: one key press, no model, no mouse. "close this tab" takes milliseconds instead of a round trip to an AI.
+SHORTCUTS = [(r"close (this |the |current )?tab", "ctrl+w", 1), (r"(open |make )?(a )?new tab", "ctrl+t", 1), (r"(re-?open|restore|bring back)( the)?( last| closed)? (closed )?tab", "ctrl+shift+t", 1),
+             (r"(go to |switch to )?(the )?next tab", "ctrl+tab", 1), (r"(go to |switch to )?(the )?(previous|last|prior) tab", "ctrl+shift+tab", 1),
+             (r"go back|back|navigate back", "alt+left", 1), (r"go forward|forward", "alt+right", 1),
+             (r"refresh|reload|refresh (the )?page|reload (the )?page", "f5", 1),
+             (r"copy( (it|this|that|all|the text|selected text))?", "ctrl+c", 1), (r"paste( (it|this|that|here))?", "ctrl+v", 1), (r"cut( (it|this|that))?", "ctrl+x", 1),
+             (r"undo( (it|that|this))?", "ctrl+z", 1), (r"redo( (it|that|this))?", "ctrl+y", 1), (r"select all( (text|of it))?", "ctrl+a", 1),
+             (r"save( (it|this|that|the file|file))?", "ctrl+s", 1), (r"find( (on|in) (the )?page)?|search (on |in )?(the )?page", "ctrl+f", 1),
+             (r"zoom in", "ctrl+plus", 2), (r"zoom out", "ctrl+minus", 2), (r"reset zoom|zoom reset|normal zoom", "ctrl+0", 1),
+             (r"(scroll |go )?(to )?(the )?(very )?top( of (the )?page)?|scroll to (the )?top", "ctrl+home", 1), (r"(scroll |go )?(to )?(the )?(very )?(bottom|end)( of (the )?page)?|scroll to (the )?bottom", "ctrl+end", 1),
+             (r"(go )?full ?screen|exit full ?screen|leave full ?screen", "f11", 1),
+             (r"minimi[sz]e( (this|the|it))?( window)?", "win+down", 1), (r"maximi[sz]e( (this|the|it))?( window)?", "win+up", 1), (r"show( me)? (the )?desktop|minimi[sz]e (all|everything)", "win+d", 1)]
+
+
+def shortcut(text):
+    """(say, do) for a command that is one keyboard shortcut, else None."""
+    t = re.sub(r"^((and|so|then|ok|okay|now|uh|um)\b[ ,]*)+", "", re.sub(r"\s+", " ", POLITE.sub(" ", text.lower())).strip(" ,.!?"))
+    for pattern, keys, times in SHORTCUTS:
+        if re.fullmatch(pattern, t):
+            return "", lambda yes=False, k=keys, n=times: hands.press_keys(k, n, yes=yes)
+    return None
 
 
 def steps(text):
     """The whole request as ready-made steps [(what to say, what to do, does it open something)], or None if it needs thinking."""
     out = []
     for part in re.split(rf",?\s+(?:and then|then|and)\s+(?={VERB}\b)", text.strip(), flags=re.I):
-        step = _touch(part) or plan(part)
+        step = shortcut(part) or _touch(part) or plan(part)
         if not step:
             return None
         out.append((*step, bool(re.match(r"\W*(please |can you |just )*(open|launch|start|go to)\b", part, re.I))))
