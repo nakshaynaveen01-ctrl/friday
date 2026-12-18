@@ -52,7 +52,7 @@ from agent import Agent  # noqa: E402
 from blob import BANDS, COLORS, SIZE, Blob  # noqa: E402
 from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
-from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops  # noqa: E402
+from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
 ABOUT_IT = re.compile(r"^\W*(no+|nope|not (that|this|the|there)|instead|also|and (also|then)|actually|wait|i mean|i meant|the other|wrong|faster|hurry|yes|yeah|use|with|without|in (the )?(brave|chrome|edge))\b", re.I)
 LEARN_ME = re.compile(r"\b(learn|remember|recogni[sz]e|save|only listen to|only obey) (only )?my voice\b|\bonly (listen to|obey) me\b", re.I)
@@ -148,11 +148,22 @@ class App:
         elif LEARN_ME.search(text) and not self.agent.busy:
             self.mouth.stop()
             threading.Thread(target=self._learn, daemon=True).start()
-        elif self.pending and (NO.match(text) or YES.match(text)):
-            self.pending["yes"] = not NO.match(text)
+        elif self.pending and yesno(text) is not None:
+            self.pending["yes"] = yesno(text)
             self.pending["done"].set()
-        elif self.pending and not self.pending.get("job"):
-            pass
+        elif self.pending and not self.pending.get("job") and len(text.split()) < 3:
+            pass  # a stray word while a question waits
+        elif self.pending and not self.pending.get("job"):  # a new request while a question waits: like other assistants, the question is dropped and the request goes on
+            p = self.pending
+            p["yes"] = False
+            p["done"].set()
+
+            def again():
+                end = time.time() + 3
+                while self.pending is p and time.time() < end:
+                    time.sleep(0.05)
+                self.heard(text, woke, sure)
+            threading.Thread(target=again, daemon=True).start()
         elif (about_job := self.jobs.said(text)) is not None:  # "show me", "hide it", "how's it going"
             self.mouth.stop()
             self.ui.put(self.captions.clear)
@@ -177,7 +188,7 @@ class App:
 
     def prefetch(self, text):
         """A head start for the model while the sentence is being confirmed. Never for a command that needs no model, a yes/no, a stop or a waiting question."""
-        if self.pending or self.agent.busy or self.agent.handed or stops(text) or CANCEL.match(text) or YES.match(text) or NO.match(text) or len(text.split()) < 3:
+        if self.pending or self.agent.busy or self.agent.handed or stops(text) or CANCEL.match(text) or yesno(text) is not None or len(text.split()) < 3:
             return
         try:
             if quick.steps(text) or self.agent.memory.replay_for(text):
@@ -490,7 +501,7 @@ class App:
         self.ui.put(lambda: setattr(self.captions, "ask", True))
         self.note("say yes or no", 30)
         self.state = "awake"
-        p["done"].wait(30)
+        p["done"].wait(20)
         self.pending = None
         self.ui.put(lambda: (self.captions.clear(), self.captions.status("Okay", 30)))
         log.info("confirmation: %s", "yes" if p["yes"] else "no")

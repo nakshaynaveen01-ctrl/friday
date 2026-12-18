@@ -27,9 +27,28 @@ REPLAY = {"click": ("name",), "open_app": ("name",), "open_url": ("url",), "pres
           "switch_window": ("name",), "search_web": ("query", "site")}
 # Phoning is offered to the model only when Pookie's own words ask for a call to somebody; otherwise it kept picking it and asking "call who?" questions that swallowed real commands.
 CALLING = re.compile(r"\b(call|phone|ring|dial)\b(?!\s+(me|it|that|this|back|off|stop|mode|about|for|is|was|from|the (police|bank)|my (phone|mom|mum|dad))\b)\s+\w+", re.I)
+SLIM = None  # built after TOOLS exists
 HANDS = {"click": hands.click, "click_at": hands.click_at, "type_text": hands.type_text, "press_keys": hands.press_keys,
          "scroll": hands.scroll, "switch_window": hands.switch_window, "open_app": hands.open_app, "open_url": hands.open_url,
          "search_web": hands.search_web}
+
+
+def _slim(tools, size=95):
+    """The same tools with short descriptions: the quick free models have small per-minute token limits (they answered 413 and 429), and half the request was the tool list."""
+    out = []
+    for t in tools:
+        f = dict(t["function"])
+        d = f["description"]
+        f["description"] = (re.split(r"(?<=[.!?])\s", d, 1)[0] if len(d) > size else d)[:size + 40]
+        params = json.loads(json.dumps(f["parameters"]))
+        for k, v in params.get("properties", {}).items():
+            if k == "done":
+                v["description"] = "Only on the very last step: the short sentence to say once it worked."
+            elif len(v.get("description", "")) > 70:
+                v["description"] = re.split(r"(?<=[.!?])\s", v["description"], 1)[0][:90]
+        f["parameters"] = params
+        out.append({"type": "function", "function": f})
+    return out
 
 
 def _tool(name, desc, req=(), /, **props):
@@ -77,6 +96,7 @@ TOOLS = [
     _tool("call_whatsapp", "Phone someone on WhatsApp and talk to them for Pookie, only when Pookie asked out loud to call them. name: the contact (the right spelling, not a mishearing). purpose: what the call is for, in a few words. "
           "Pookie is asked to say yes first.", ["name", "purpose"], name="string", purpose="string"),
 ]
+SLIM = _slim(TOOLS)
 
 PROMPT = """You are Friday, Pookie's voice assistant, running on their Windows PC. You can see the screen and use the mouse and keyboard.
 - Chat, opinions, ideas and things you know: just answer, straight away, without any tool.
@@ -433,18 +453,18 @@ class Agent:
             c["thought_signature"] = google["thought_signature"] = sig
 
     def _ask(self, r, messages, tools=True):
-        body = {"model": r["model"], "messages": messages, "tools": TOOLS, "temperature": 0.3, "max_tokens": 1500, **({"temperature": 0.8} if not any(m["role"] == "tool" for m in messages) else {}), "reasoning_effort": r["effort"]}
+        body = {"model": r["model"], "messages": messages, "tools": TOOLS if "gemini" in r["model"] else SLIM, "temperature": 0.3, "max_tokens": 1500, **({"temperature": 0.8} if not any(m["role"] == "tool" for m in messages) else {}), "reasoning_effort": r["effort"]}
         if not tools:
             del body["tools"]
         elif tools is not True:
-            body["tools"] = tools
+            body["tools"] = tools if "gemini" in r["model"] else _slim(tools)
         if self.job:
             body["max_tokens"] = 4000
         elif not tools:
             body["max_tokens"] = 700
         began = time.time()
         try:
-            res = self.http.post(r["url"], headers={"Authorization": f"Bearer {r['key']}"}, timeout=60 if self.job else 20, json=body)
+            res = self.http.post(r["url"], headers={"Authorization": f"Bearer {r['key']}"}, timeout=60 if self.job else 12, json=body)
             if res.status_code == 200:
                 msg = res.json()["choices"][0]["message"]
                 if msg.get("content") or msg.get("tool_calls"):
@@ -476,7 +496,7 @@ class Agent:
                 self._check()
                 if line:
                     running.add(self.pool.submit(self._ask, line.pop(0), messages, tools))
-                done, running = wait(running, timeout=(1.3 if tools else 0.9) if line else 0.5, return_when=FIRST_COMPLETED)
+                done, running = wait(running, timeout=(0.9 if tools else 0.7) if line else 0.5, return_when=FIRST_COMPLETED)
                 for f in done:
                     if f.result():
                         return f.result()
@@ -583,7 +603,7 @@ class Agent:
         try:
             hands.begin(text)
             self.sure = sure  # it is certainly Pookie talking to her: there is always an answer
-            waiting = threading.Timer(1.5, self.app.filler)  # never a silence that feels like she didn't hear
+            waiting = threading.Timer(1.0, self.app.filler)  # never a silence that feels like she didn't hear
             if sure:
                 waiting.start()
             try:

@@ -194,6 +194,23 @@ def test_incoming_detection_reads_only_a_small_ringing_window():
     print("incoming detection ok")
 
 
+def test_yes_no_understands_natural_answers():
+    import voice
+    for t, want in [("yes", True), ("yes do it please", True), ("yeah go ahead", True), ("okay send it", True), ("no", False), ("no leave it", False), ("don't send it", False), ("wait", False),
+                    ("open my downloads", None), ("what is the weather like today in London", None)]:
+        assert voice.yesno(t) is want, (t, voice.yesno(t))
+    print("yes/no ok")
+
+
+def test_slim_tools_keep_every_tool_and_shrink_the_request():
+    import json
+    import agent
+    assert [t["function"]["name"] for t in agent.SLIM] == [t["function"]["name"] for t in agent.TOOLS]
+    assert len(json.dumps(agent.SLIM)) < 0.8 * len(json.dumps(agent.TOOLS))
+    assert all("required" in t["function"]["parameters"] for t in agent.SLIM)
+    print("slim tools ok")
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass
