@@ -197,14 +197,15 @@ class App:
         self.call_stop.clear()
         source = None
         try:
-            source = loopback.Loopback()
+            source = loopback.Both()
             if source.error:
                 raise RuntimeError("I couldn't listen to the call sound: " + source.error)
             threading.Thread(target=self._esc_ends_call, daemon=True).start()
             self.note(f"On a call with {name}. Esc or click me to end it.", 600)
-            c = callmod.Call(source=source.q, speak=self.mouth.say, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
+            c = callmod.Call(source=source, speak=self.mouth.say, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
                              think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=whatsapp.WhatsApp(self.confirm))
             summary = c.run(name, purpose)
+            log.info("call: ended=%s, they spoke %d times, I spoke %d times, call sound peaks %s", c.ended or "?", sum(w == "them" for w, _ in c.talk), sum(w == "me" for w, _ in c.talk), source.peaks())
         except Exception as e:  # noqa: BLE001
             log.exception("call failed")
             summary = f"The call didn't work: {str(e)[:120]}"

@@ -80,29 +80,30 @@ class Call:
 
     # ---- listening ----
     def _utterances(self, wait):
-        """Yield each thing the other person says, as text; None on a quiet tick. Stops at `wait` seconds of nothing."""
-        speech, quiet, frames, last = False, 0.0, [], self.clock()
+        """Yield each thing the other person says, as text; None on a quiet tick. Stops at `wait` seconds of nothing.
+        Time, not chunk counts, decides when a sentence is over: the loopback sends nothing at all while the speakers are silent."""
+        speech, voiced_at, frames, last = False, 0.0, [], self.clock()
         while not self.stop.is_set():
             for c in self._chunks():
                 now = self.clock()
                 if self.speaking() or now < self.muted_until:
-                    speech, quiet, frames, last = False, 0.0, [], now  # never listen to ourselves
+                    speech, frames, last = False, [], now  # never listen to ourselves
                     continue
                 if self.vad(c) > 0.5:
-                    speech, quiet = True, 0.0
+                    speech, voiced_at = True, now
                     frames.append(c)
                 elif speech:
-                    quiet += CHUNK / SR
                     frames.append(c)
-                    if quiet > 0.7:
-                        audio = np.concatenate(frames).astype(np.float32) / 32768.0
-                        speech, quiet, frames, last = False, 0.0, [], now
-                        if len(audio) > 0.4 * SR:
-                            text = (self.hear(audio) or "").strip()
-                            if text:
-                                yield text
+            now = self.clock()
+            if speech and now - voiced_at > 0.7:
+                audio = np.concatenate(frames).astype(np.float32) / 32768.0
+                speech, frames, last = False, [], now
+                if len(audio) > 0.4 * SR:
+                    text = (self.hear(audio) or "").strip()
+                    if text:
+                        yield text
             yield None
-            if self.clock() - last > wait:
+            if not speech and self.clock() - last > wait:
                 return
 
     def _chunks(self):

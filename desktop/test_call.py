@@ -85,6 +85,14 @@ def test_normal_call():
     print("normal call ok:", said)
 
 
+def test_sentence_ends_even_when_the_speakers_go_silent():
+    """The real loopback sends no sound at all after the other person stops: only the clock can say the sentence is over."""
+    c, said, _, _ = make([("say", 1.2)], ["Hello?"], answer_wait=20)
+    c.run("Ravi", "x")
+    assert said and said[0].startswith(call.OPENER), said
+    print("silent-speaker ok")
+
+
 def test_no_answer():
     c, said, drv, _ = make([("quiet", 3)], [], answer_wait=10)
     out = c.run("Ravi", "hello")

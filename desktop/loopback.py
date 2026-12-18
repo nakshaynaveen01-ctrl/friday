@@ -67,8 +67,9 @@ def to_16k(x, rate, channels):
 class Loopback(threading.Thread):
     """Chunks of what is being played, in .q as int16 mono 16 kHz arrays, until close()."""
 
-    def __init__(self):
+    def __init__(self, role=1):
         super().__init__(daemon=True)
+        self.role, self.peak = role, 0  # 1 = the usual speakers, 2 = the "communications" device: calls often play there (a headset, say)
         self.q, self.stop, self.error, self.started = queue.Queue(maxsize=400), threading.Event(), None, threading.Event()
         self.start()
         self.started.wait(5)
@@ -79,7 +80,7 @@ class Loopback(threading.Thread):
     def run(self):
         try:
             with hands._com():
-                dev = CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices, CLSCTX_ALL).GetDefaultAudioEndpoint(0, 1)
+                dev = CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices, CLSCTX_ALL).GetDefaultAudioEndpoint(0, self.role)
                 client = dev.Activate(byref(_Client._iid_), CLSCTX_ALL, None).QueryInterface(_Client)
                 fmt = client.GetMixFormat()
                 f = ctypes.cast(fmt, POINTER(_Format)).contents
@@ -100,6 +101,7 @@ class Loopback(threading.Thread):
                             raw = np.ctypeslib.as_array(ctypes.cast(data, POINTER(c_float)), (frames * ch,)).copy()
                         cap.ReleaseBuffer(frames)
                         pcm = (np.clip(to_16k(raw, rate, ch), -1, 1) * 32767).astype(np.int16)
+                        self.peak = max(self.peak, int(np.abs(pcm).max()) if len(pcm) else 0)
                         if not self.q.full():
                             self.q.put(pcm)
                 client.Stop()
@@ -107,3 +109,30 @@ class Loopback(threading.Thread):
             self.error = type(e).__name__ + ": " + str(e)[:120]
         finally:
             self.started.set()
+
+
+class Both:
+    """The speakers and the communications device together: whichever of them has the call's sound is heard. Same shape as a queue for call.py."""
+
+    def __init__(self):
+        self.a, self.b = Loopback(1), Loopback(2)
+        self.error = self.a.error if self.a.error and self.b.error else None
+
+    def get(self, timeout=0.1):
+        got = []
+        for lb in (self.a, self.b):
+            try:
+                got.append(lb.q.get_nowait())
+            except queue.Empty:
+                pass
+        if not got:
+            time.sleep(min(timeout, 0.02))
+            raise queue.Empty
+        return max(got, key=lambda x: int(np.abs(x).max()) if len(x) else 0)
+
+    def peaks(self):
+        return self.a.peak, self.b.peak
+
+    def close(self):
+        self.a.close()
+        self.b.close()
