@@ -28,6 +28,7 @@ except OSError:  # something loaded earlier (the sound library) already chose fo
     sys.coinit_flags = 2
     import comtypes  # noqa: E402
 import uiautomation as auto  # noqa: E402
+import uicache  # noqa: E402
 from PIL import Image
 
 u32 = ctypes.windll.user32
@@ -262,12 +263,12 @@ def see(text_limit=2500):
         return "No window is open."
     _guard(hwnd)
     with _com():
-        for attempt in range(3):
+        end = time.time() + 0.7  # browsers switch accessibility on at the first request: look again until it is there
+        while True:
             found = _scan(hwnd)
-            if len([e for e in found if e["kind"] != "text"]) >= 6:
+            if len([e for e in found if e["kind"] != "text"]) >= 6 or time.time() > end:
                 break
-            if attempt < 2:
-                time.sleep(0.15 + 0.25 * attempt)  # browsers switch accessibility on at the first request
+            time.sleep(0.05)
     _elements = [e for e in found if e["kind"] not in ("text", "document")][:110]
     lines = [f'{i} {e["kind"]} "{e["name"][:70]}"' + (f' = "{e["value"][:60]}"' if e["value"] else "") + (" (focused)" if e["focus"] else "")
              for i, e in enumerate(_elements)]
@@ -281,19 +282,20 @@ def see(text_limit=2500):
 
 
 def settle(most=1.2):
-    """Wait only as long as the window is still changing, instead of a fixed pause."""
-    hwnd, last, end = target(), None, time.time() + most
-    time.sleep(0.06)
+    """Wait for the window to change and stop changing, not for a fixed time: done as soon as it changed and is still, or after 0.2 s if nothing changed."""
+    hwnd, start = target(), time.time()
+    first = last = None
     with _com():
-        while hwnd and time.time() < end:
+        while hwnd and time.time() - start < most:
             began = time.time()
             now = (_title(hwnd), _count(hwnd))
             if time.time() - began > 0.25:  # a huge window: counting it again would cost more than the wait
                 return
-            if now == last:
+            first = now if first is None else first
+            if now == last and (now != first or time.time() - start > 0.2):
                 return
             last = now
-            time.sleep(0.06)
+            time.sleep(0.03)
 
 
 def _count(hwnd):
@@ -330,6 +332,35 @@ def _visible(hwnd, iua, cache, secs=1.2):
 
 
 def _scan(hwnd):
+    found = _scan_raw(hwnd)
+    try:
+        uicache.remember(_proc(hwnd)[1], found, _plainly)
+    except Exception:  # noqa: BLE001  (the cache is only a help)
+        pass
+    return found
+
+
+def _cache_request(iua):
+    cache = iua.CreateCacheRequest()
+    for p in (30005, 30003, 30001, 30019, 30045, 30008, 30086, 30079):
+        cache.AddProperty(p)
+    return cache
+
+
+def _find_direct(hwnd, names):
+    """Ask Windows for just these exact names (visible ones): about a tenth of a second instead of reading the whole window."""
+    iua = auto.uiautomation._AutomationClient.instance().IUIAutomation
+    cond = None
+    for n in names:
+        c = iua.CreatePropertyCondition(30005, n)
+        cond = c if cond is None else iua.CreateOrCondition(cond, c)
+    if cond is None:
+        return []
+    arr = iua.ElementFromHandle(hwnd).FindAllBuildCache(4, iua.CreateAndCondition(iua.CreatePropertyCondition(30022, False), cond), _cache_request(iua))
+    return _read((arr.GetElement(i) for i in range(min(arr.Length, 40))), hwnd)
+
+
+def _scan_raw(hwnd):
     iua = auto.uiautomation._AutomationClient.instance().IUIAutomation
     cache = iua.CreateCacheRequest()
     for p in (30005, 30003, 30001, 30019, 30045, 30008, 30086, 30079):
@@ -438,6 +469,9 @@ def _judge(label, yes, kind="", task=None):
 class Unsure(Exception):
     """No single clear match on the screen: let the model look."""
 
+    def __str__(self):
+        return f'Not sure which "{(self.args[0] if self.args else "that")[:40]}" is meant: there is not exactly one clear match on the screen.'
+
 
 class _KI(ctypes.Structure):
     _fields_ = [("vk", wintypes.WORD), ("scan", wintypes.WORD), ("flags", wintypes.DWORD), ("time", wintypes.DWORD), ("extra", ctypes.c_size_t)]
@@ -474,18 +508,21 @@ def _quiet(e, text=None):
             v = c.GetPattern(auto.PatternId.ValuePattern)
             if not v or v.IsReadOnly:
                 return False
-            v.SetValue(text)
-            time.sleep(0.03)
-            return (v.Value or "").strip() == text.strip()
+            v.SetValue(text, waitTime=0)  # (the library naps 0.5 s after every action unless told not to)
+            for _ in range(8):  # read it back: it is only done when the box really holds it
+                if (v.Value or "").strip() == text.strip():
+                    return True
+                time.sleep(0.03)
+            return False
         for pid, act in ((auto.PatternId.InvokePattern, "Invoke"), (auto.PatternId.TogglePattern, "Toggle"),
                          (auto.PatternId.SelectionItemPattern, "Select"), (auto.PatternId.ExpandCollapsePattern, "Expand")):
             p = c.GetPattern(pid)
             if p:
-                getattr(p, act)()
+                getattr(p, act)(waitTime=0)  # no half-second nap: the window is checked for its change instead (settle)
                 return True
         p = c.GetPattern(auto.PatternId.LegacyIAccessiblePattern)
         if p and p.DefaultAction:
-            p.DoDefaultAction()
+            p.DoDefaultAction(waitTime=0)
             return True
     except ValueError:
         raise
@@ -586,6 +623,22 @@ def _element(i, quiet=False):
     return e
 
 
+REASONS = [(r"page (in this window )?changed", "page-changed"), (r"isn't under the pointer|covering that spot", "covered"), (r"No element with that number", "no-such-element"),
+           (r"in another window", "other-window"), (r"window .*closed|That window closed", "window-closed"), (r"No text box is selected|not a text box|more than one", "no-text-box"),
+           (r"wouldn't bring that window", "cant-focus"), (r"Nothing on the screen changed", "no-effect"), (r"took more than", "too-slow"), (r"Busy|using the mouse", "mouse-busy"),
+           (r"Not allowed|I don't|stay out of|press yourself|for you to do", "blocked"), (r"user said no", "you-said-no"), (r"isn't exactly one|Unsure|not sure which", "not-sure-which"),
+           (r"There's no app|No open window", "no-such-window"), (r"admin rights", "admin-window")]
+
+
+def why(result):
+    """A short code for why a step failed, from its message: so the log says what breaks without ever holding text from the screen."""
+    first = (result or "").split("\n", 1)[0]
+    for pattern, code in REASONS:
+        if re.search(pattern, first, re.I):
+            return code
+    return "other"
+
+
 def looks():
     """A fingerprint of the window, to tell whether a click really did something."""
     hwnd = target()
@@ -601,6 +654,7 @@ def click(element, double=False, right=False, yes=False):
     _judge(e["name"], yes, e["kind"])
     if _task:
         _task["pressed"] = (e["name"], e["y"])
+        _task["pressed_at"] = time.time()
     dead = (_task or {}).get("dead", set())  # pressed before in this task and nothing happened: now with the real mouse
     if (e["name"], e["y"]) in dead:
         pass
@@ -634,9 +688,22 @@ def click_named(want, nth=0, yes=False):
     """Press the one thing on screen called this, without asking a model. Unsure if there isn't exactly one clear match."""
     global _elements
     _hands_off(mouse=False)
-    hwnd, want = target(), _plainly(want)
+    said, hwnd, want = str(want).strip(), target(), _plainly(want)
     _guard(hwnd)
-    end = time.time() + 2.5
+    names = list(dict.fromkeys([said, said.title(), said.capitalize(), *uicache.exact_names(_proc(hwnd)[1], want, _plainly)]))
+    if not nth or nth == 1:  # the exact name asked for, or remembered: ask Windows for just that one
+        try:
+            with _com():
+                direct = [e for e in _find_direct(hwnd, names) if e["kind"] not in ("text", "document", "edit")]
+        except Exception:  # noqa: BLE001
+            direct = []
+        one = _called(want, direct)
+        if len(one) == 1:
+            _elements = direct
+            return click(one[0], yes=yes)
+    began = time.time()
+    grace = 1.5 if _task and began - _task.get("pressed_at", 0) < 3 else 0.3  # just after a press the page may still be changing: wait for the button to appear; otherwise say so fast
+    end = began + 2.5
     while True:
         with _com():
             everything = [e for e in _scan(hwnd) if e["name"]]
@@ -646,9 +713,9 @@ def click_named(want, nth=0, yes=False):
             plain = [i for i, e in enumerate(everything) if e["kind"] == "text" and _plainly(e["name"]) == want]
             if len(plain) == 1:
                 found, one = everything, plain
-        if one or len(found) >= 8 or time.time() > end:
+        if one or (len(found) >= 8 and time.time() - began > grace) or time.time() > end:
             break
-        time.sleep(0.2)  # only the title bar so far: the page is still coming
+        time.sleep(0.03)  # only the title bar so far: the page is still coming
     if not one or (len(one) > 1 and not nth) or nth > len(one):
         raise Unsure(want)
     _elements = found
@@ -698,6 +765,33 @@ def click_at(x, y, what, yes=False):
     return f"Clicked {what}."
 
 
+def _wait_edit_focus(secs=0.4):
+    """After clicking a box: until a text box really has the keyboard focus (instead of a fixed pause)."""
+    end = time.time() + secs
+    while time.time() < end:
+        try:
+            with _com():
+                f = auto.GetFocusedControl()
+                if f and f.ControlTypeName in ("EditControl", "ComboBoxControl", "DocumentControl"):
+                    return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.02)
+    return False
+
+
+def _only_edit(hwnd):
+    """The element number of the one text box in the window (not an address or secret box), or None if there are none or several."""
+    global _elements
+    with _com():
+        found = _scan(hwnd)
+    edits = [e for e in found if e["kind"] == "edit" and not e["secret"] and not ADDRESS_BAR.search(e["name"]) and not SECRET_FIELD.search(e["name"])]
+    if len(edits) != 1:
+        return None
+    _elements = found
+    return found.index(edits[0])
+
+
 def type_text(text, element=None, clear=False):
     text = str(text)[:3000]
     if _task:
@@ -714,7 +808,7 @@ def type_text(text, element=None, clear=False):
             return "Typed it."
         e = _element(element)
         _press_mouse(e["x"], e["y"], e["hwnd"])
-        time.sleep(0.08)
+        _wait_edit_focus()
     else:
         _hands_off()
     hwnd = target()
@@ -731,8 +825,11 @@ def type_text(text, element=None, clear=False):
         kind = f.ControlTypeName if f else ""
         in_browser = _proc(hwnd)[1] in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe")
         if kind not in ("EditControl", "ComboBoxControl") and not (kind == "DocumentControl" and not in_browser):
-            # otherwise letters act as shortcuts (e archives a mail) and a space presses a button
-            raise ValueError("No text box is selected. Call see, then give the number of an edit element.")
+            # otherwise letters act as shortcuts (e archives a mail) and a space presses a button: so find the box instead of typing blind
+            pick = _only_edit(hwnd)
+            if pick is not None:
+                return type_text(text, element=pick, clear=clear)
+            raise ValueError("No text box is selected, and there is more than one (or none). Call see, then give the number of the edit element.")
     if clear:
         _combo("ctrl+a")
     if u32.GetForegroundWindow() != hwnd:

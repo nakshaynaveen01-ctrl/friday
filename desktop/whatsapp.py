@@ -22,7 +22,8 @@ class WhatsApp:
                 raise ValueError("You said no, so I didn't call.")
             return self.h.click_named(name, yes=True)
 
-    def dial(self, name):
+    def open_chat(self, name, said="call"):
+        """Open WhatsApp and the chat with this name (exactly one match, or it stops and says so). Used by calls and by "open the chat with ..."."""
         h = self.h
         self.stage = "open"
         h.open_app("WhatsApp")
@@ -31,14 +32,18 @@ class WhatsApp:
         self.stage = "search"
         h.press_keys("ctrl+f")
         h.type_named(name, "Search")
-        self.pause(1.0)
+        self.pause(0.3)
         h.settle()
         self.stage = "chat"
         try:
             h.click_named(name)  # exactly one chat with that name, or it stops and asks
         except h.Unsure:
-            raise ValueError(f"I found more than one {name}, or none, so I didn't call.")
+            raise ValueError(f"I found more than one {name}, or none, so I didn't {said}.")
         h.settle()
+
+    def dial(self, name):
+        h = self.h
+        self.open_chat(name)
         self.stage = "button"
         for button in CALL_BUTTONS:
             try:

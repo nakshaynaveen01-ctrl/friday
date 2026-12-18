@@ -1023,7 +1023,8 @@ class Agent:
                     result = "Nothing on the screen changed after that press, so it probably did not work. Look at the screen below: if it really isn't done, click it once more (with the real mouse this time) or try another button. Don't say it worked.\n" + result
                 picture = pic or picture
                 # no titles, addresses or text in the log: what you look at stays private
-                log.info("step %s: %s", name, "failed" if result.startswith(("Not allowed", "That failed", "The user said no")) else "ok")
+                failed_now = result.startswith(("Not allowed", "That failed", "The user said no", "Nothing on the screen changed"))
+                log.info("step %s: %s%s", name, "failed" if failed_now else "ok", f" ({hands.why(result)})" if failed_now else "")
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                 if not result.startswith(("Not allowed", "That failed", "The user said no", "Unknown", "Nothing on the screen changed", "There's no app", "No open window")) and name not in LOOKS:
                     acted = True
@@ -1166,7 +1167,15 @@ class Agent:
                     args_label = label or ""
             extra = {"said": said} if name == "open_url" and show else {}
             try:
-                out = do(**args, **extra)
+                try:
+                    out = do(**args, **extra)
+                except ValueError as e:
+                    stale = re.search(r"page (in this window )?changed|isn't under the pointer|in another window|No element with that number", str(e), re.I)
+                    if name == "click" and stale and args_label and not self.on_web:  # an old element number after the screen moved on: find the same button again by its name
+                        log.info("click: the screen moved on, finding it again by name")
+                        out = hands.click_named(args_label)
+                    else:
+                        raise
             except hands.NeedsYes as q:
                 if not self.app.confirm(str(q)):
                     return "The user said no (or didn't answer). Don't do it, and don't try another way around it.", None

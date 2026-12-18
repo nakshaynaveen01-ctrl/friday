@@ -568,6 +568,33 @@ def test_phase2_freellmapi_is_started_when_down_and_not_in_a_loop():
     print("keepalive ok:", log)
 
 
+def test_phase3_only_button_labels_are_remembered_never_names_or_page_text():
+    import tempfile
+    import pathlib
+    import uicache
+    for name, kind, want in [("Voice call", "button", True), ("Voice call 2 minutes 8:35 pm", "button", False), ("Reyaansh Tetr 9:29 pm hello", "item", False), ("Search or start a new chat", "edit", True),
+                             ("Type a message to Reyaansh Tetr", "edit", False), ("Play", "button", True), ("Say hello to Prerna Ak47", "button", False), ("Dark mode", "checkbox", True), ("Some long paragraph of page text", "text", False)]:
+        assert uicache.keepable(name, kind) is want, (name, kind)
+    uicache.FILE, uicache._data = pathlib.Path(tempfile.mkdtemp()) / "c.json", {}   # never the real cache file
+    plain = lambda t: t.lower().strip()  # noqa: E731
+    n = uicache.remember("spotify.exe", [{"name": "Play", "kind": "button"}, {"name": "Next", "kind": "button"}, {"name": "Reyaansh 9:29 pm", "kind": "item"}], plain)
+    assert n == 2 and uicache.exact_names("spotify.exe", "play", plain) == ["Play"] and uicache.exact_names("notepad.exe", "play", plain) == []
+    assert uicache.remember("notepad.exe", [{"name": "Save", "kind": "button"}], plain) == 0  # only the four chosen apps
+    print("ui cache ok")
+
+
+def test_phase3_failures_are_logged_with_a_short_reason():
+    import hands
+    for msg, code in [("That failed: The page changed. Call see again.", "page-changed"), ("That failed: \"Send\" isn't under the pointer any more, so I didn't click.", "covered"),
+                      ("That failed: No element with that number. Call see first.", "no-such-element"), ("That failed: No text box is selected, and there is more than one (or none).", "no-text-box"),
+                      ("That failed: Not sure which \"beta\" is meant: there is not exactly one clear match on the screen.", "not-sure-which"),
+                      ("Not allowed: I stay out of Bank. That one is for you to do by hand.", "blocked"), ("Nothing on the screen changed after that press", "no-effect"),
+                      ("That failed: click took more than 30 seconds, so it was skipped.", "too-slow"), ("That failed: something odd", "other")]:
+        assert hands.why(msg) == code, (msg, hands.why(msg))
+    assert "Not sure which" in str(hands.Unsure("zeta"))
+    print("failure reasons ok")
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass

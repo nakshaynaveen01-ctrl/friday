@@ -60,3 +60,42 @@ say is accepted if it is **your verified voice** (or starts with "Friday", or is
 30 sample commands, run once calm and once as a burst, showed **no clear speed difference** (median about 0.65 s both before and after; the
 run-to-run noise from your free quotas was bigger than any difference). The slow answers you see (15 s and more) come from the number of steps in a
 task and from the PC actions, which is Phase 3. I also tried three extra fallback models and left them out: two hang for 20 s and one does not exist.
+
+## Phase 3: faster, more reliable PC actions (19 Dec 2026)
+
+**The problem:** about 40% of clicks and every typing step failed in the log, and actions felt slow.
+
+**What was found (the big one):** the Windows-accessibility library Friday uses **sleeps half a second after every press, tick, selection and typed value**,
+unless told not to. Every Friday click was 0.5 s of nothing. Friday now passes `waitTime=0` and checks the window for its change instead.
+
+**What changed**
+1. **No half-second nap per action** (above), and the other fixed waits replaced by waiting for the window to change: `settle()` finishes as soon as the
+   window changed and is still (or after 0.2 s if nothing changed); looking at a page polls every 0.05 s; after clicking a box Friday waits until it
+   really has the keyboard focus; a typed value is read back until the box holds it.
+2. **Direct find.** To press "Beta" Friday asks Windows for just that visible button (about 0.07 s) instead of reading the whole window. If there isn't
+   exactly one match she falls back to the full scan as before.
+3. **Remembered button names** for WhatsApp, Brave/Chrome, Spotify and File Explorer (`memory/desktop/ui-cache.json`, this laptop only): only labels of
+   buttons, tabs, menu items, check boxes and search boxes, never chat names, list rows, page text or anything with a number in it.
+4. **Typing with no box chosen:** if exactly one text box is on the screen Friday uses it, instead of failing with "No text box is selected". With
+   several she says so.
+5. **A press waits for a slow button.** Just after a press, a button that isn't there yet is waited for (up to 1.5 s); otherwise "not there" is said
+   within 0.3 s.
+6. **A stale click is found again by name.** If the screen moved on since she last looked ("page changed", "not under the pointer"), the same button
+   is looked up again by its name once.
+7. **Failure reasons in the log:** `step click: failed (covered)` with codes such as page-changed, covered, no-such-element, no-text-box,
+   not-sure-which, blocked, too-slow. No screen text.
+8. **A ready-made routine:** "open the chat with <name>" opens WhatsApp, searches, and opens that one chat (it never types a message or sends anything).
+   Calls use the same routine.
+
+**Measured** on a test window of our own and a fresh Calculator (15 tasks, mouse fallback off, run twice each):
+
+| | Before | After |
+|---|---|---|
+| Tasks that worked | 14 of 15 | 15 of 15 |
+| Average time per task | 1.30 s | 0.41 s |
+| Press a button / type in a box | about 0.65 s | about 0.2 s |
+| Calculator 5 + 3 = (five presses) | about 2.9 s | about 0.35 s |
+
+**Not measured:** the real WhatsApp, Spotify and Brave windows (I don't touch your windows), so the gain there is expected, not proven. Steps are not yet
+re-run automatically when an acknowledged press changes nothing visible, because a repeat could do the same thing twice (a second download, say); that
+case is still reported to the model as before.
