@@ -12,6 +12,7 @@ END_BUTTONS = ("End call", "Leave call", "End", "Hang up")
 class WhatsApp:
     def __init__(self, confirm, h=hands, pause=time.sleep):
         self.confirm, self.h, self.pause = confirm, h, pause
+        self.stage = ""  # where a call got to, for the log (no names)
 
     def _press(self, name):
         try:
@@ -23,18 +24,22 @@ class WhatsApp:
 
     def dial(self, name):
         h = self.h
+        self.stage = "open"
         h.open_app("WhatsApp")
         h.adopt(True)
         h.settle()
+        self.stage = "search"
         h.press_keys("ctrl+f")
         h.type_named(name, "Search")
         self.pause(1.0)
         h.settle()
+        self.stage = "chat"
         try:
             h.click_named(name)  # exactly one chat with that name, or it stops and asks
         except h.Unsure:
             raise ValueError(f"I found more than one {name}, or none, so I didn't call.")
         h.settle()
+        self.stage = "button"
         for button in CALL_BUTTONS:
             try:
                 self._press(button)
@@ -45,12 +50,9 @@ class WhatsApp:
 
     # ---- incoming calls ----
     def incoming(self):
-        """Who is calling, if WhatsApp is showing an incoming call (a small window with Accept and Decline), else None. Reads the window only."""
+        """Who is calling, if WhatsApp is showing an incoming call (Accept and Decline buttons, in its own small window or inside the main one), else None. Reads the windows only."""
         for hwnd, _title, exe in self.h.windows():
             if not exe.startswith("whatsapp"):
-                continue
-            l, t, r, b = self.h._rect(hwnd)
-            if r - l > 700 or b - t > 600:  # the main window is big; the ring is a small one
                 continue
             try:
                 els = self.h._scan(hwnd)
@@ -63,6 +65,17 @@ class WhatsApp:
                          and not re.search(r"whatsapp|call|accept|decline|answer|incoming|ringing|video|voice", e["name"], re.I)]
                 return words[0] if words else "someone"
         return None
+
+    def labels(self):
+        """The call-related button labels in WhatsApp's windows (no chat names), for the log when a ring was heard but no Accept button was found."""
+        out = []
+        for hwnd, _t, exe in self.h.windows():
+            if exe.startswith("whatsapp"):
+                try:
+                    out += [e["name"][:30] for e in self.h._scan(hwnd) if e["kind"] == "button" and re.match(r"(accept|answer|decline|reject|ignore|end|mute|speaker|call|voice|video)", e["name"], re.I)]
+                except Exception:  # noqa: BLE001
+                    pass
+        return sorted(set(out))[:12]
 
     def accept(self):
         self._invoke(r"(accept|answer)( call)?")

@@ -363,7 +363,13 @@ def _read(elements, hwnd):
                         "box": (r.left, r.top, r.right, r.bottom)})
         except Exception:
             continue
-    return out
+    seen, unique = set(), []
+    for e in out:  # some apps (WhatsApp) list every element twice, at the same spot: "two search boxes" made every click on them unsure
+        key = (e["name"], e["kind"], e["box"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(e)
+    return unique
 
 
 def picture():

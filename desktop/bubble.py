@@ -60,6 +60,12 @@ GREETINGS = ["Yes, Pookie?", "I'm up.", "Here, Pookie.", "Listening."]
 FILLERS = ["One sec.", "Let me check.", "On it."]
 
 
+# A task she mentions (not a direct action on the screen) runs in the background by default, so the windows aren't pulled up and she can keep talking.
+TASK_WORDS = re.compile(r"\b(research|find (me |out )?(\w+ ){1,5}(on|about|for|from|in|at|who|that|which)|look (up|for)|compare|collect|gather|summari[sz]e|organi[sz]e|clean (up|out)|download|build|monitor|keep an eye|"
+                        r"fill (in|out)|apply (to|for)|scrape|analy[sz]e|set up|sign up|rename|sort|export|prepare|shortlist|lead generation|find leads|generate leads)\b", re.I)
+DIRECT = re.compile(r"\b(open|launch|click|press|tap|type (it|this|that|here|in|into)|scroll|play|pause|resume|skip|volume|mute|close|switch|go (to|back)|show me|this|here|screen|window|tab|zoom|copy|paste|undo|minimi[sz]e|maximi[sz]e|louder|quieter|next|previous|stop|right now|in front of me)\b", re.I)
+# "actually, do X instead", "scratch that, X": the new request replaces the running one
+SUPERSEDE = re.compile(r"^\W*(?:no\W+|okay\W+|ok\W+|wait\W+|hold on\W+)*(actually|instead|scratch that|forget (?:that|it)|never ?mind|change of plan|cancel that|drop that)\b[,.\s]*(.+)$", re.I)
 ANSWER_CALLS = re.compile(r"\b(?:(stop|don'?t|do not|no more)\W+(?:answering|answer|picking up|pick up)|(?:answer|pick up|take)\W+(?:all )?my (?:whatsapp )?calls?)\b(?:\W+my (?:whatsapp )?calls?)?", re.I)
 
 
@@ -67,7 +73,7 @@ class App:
     def __init__(self):
         self.state, self.ui, self.pending = "off", queue.Queue(), None
         self.in_call, self.call_stop = False, threading.Event()
-        self.wa = None
+        self.wa, self.phone_down = None, False
         self.root = tk.Tk()
         self.root.title("Friday bubble")
         self.root.overrideredirect(True)
@@ -169,7 +175,24 @@ class App:
             self.ui.put(self.captions.clear)
             if about_job:
                 self.mouth.say(about_job)
+        elif (sup := SUPERSEDE.match(text)) and len(sup.group(2).split()) >= 3 and (self.agent.busy or self.todo or self.jobs.running()):
+            self.mouth.stop()  # the new request takes over from whatever is running
+            self.agent.stop()
+            self.agent.extra.clear()
+            self.todo.clear()
+            self.ui.put(self.captions.clear)
+
+            def then():
+                end = time.time() + 6
+                while self.agent.busy and time.time() < end:
+                    time.sleep(0.1)
+                self.heard(sup.group(2).strip(), woke, sure)
+            threading.Thread(target=then, daemon=True).start()
         elif START.search(text) and len(text.split()) > 4 and not self.agent.busy:
+            self.mouth.stop()
+            self.mouth.say(self.start_job(text))
+        elif self._background(text):
+            log.info("a task, so it runs in the background")
             self.mouth.stop()
             self.mouth.say(self.start_job(text))
         elif self.agent.busy:  # she is working on something: that goes on, and so does the conversation
@@ -185,6 +208,15 @@ class App:
             self.ui.put(self.captions.clear)  # also takes any old yes/no away
             self.note(f"“{text[:60]}”")
             threading.Thread(target=self._do, args=(text, sure), daemon=True).start()
+
+    def _background(self, text):
+        """A request that is a piece of work, not a direct action on what's on screen: it goes to a background job by default."""
+        if len(text.split()) < 5 or not TASK_WORDS.search(text) or DIRECT.search(text) or self.agent.handed or len(self.jobs.running()) >= self.jobs.MOST:
+            return False
+        try:
+            return not quick.steps(text) and not self.agent.memory.replay_for(text) and not self.agent._just_talk(text)
+        except Exception:  # noqa: BLE001
+            return False
 
     def prefetch(self, text):
         """A head start for the model while the sentence is being confirmed. Never for a command that needs no model, a yes/no, a stop or a waiting question."""
@@ -229,7 +261,7 @@ class App:
                              think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=self.wa if incoming else whatsapp.WhatsApp(self.confirm), caller=name if incoming else "",
                              max_secs=240 if incoming else 420, idle_secs=20 if incoming else 30)
             summary = c.answer() if incoming else c.run(name, purpose)
-            log.info("call: ended=%s, they spoke %d times, I spoke %d times, call sound peaks %s", c.ended or "?", sum(w == "them" for w, _ in c.talk), sum(w == "me" for w, _ in c.talk), source.peaks())
+            log.info("call: stage=%s, ended=%s, they spoke %d times, I spoke %d times, call sound peaks %s", getattr(c.driver, "stage", ""), c.ended or "?", sum(w == "them" for w, _ in c.talk), sum(w == "me" for w, _ in c.talk), source.peaks())
         except Exception as e:  # noqa: BLE001
             log.exception("call failed")
             summary = f"The call didn't work: {str(e)[:120]}"
@@ -245,30 +277,41 @@ class App:
 
     def _watch_calls(self):
         """With "answer my calls" on, and the laptop otherwise free, an incoming WhatsApp call is picked up after a few rings and Friday takes a message.
+        A ring is heard first (WhatsApp's own sound, read from Windows), then the Accept button is looked for: no guessing at a window that may not exist.
         Off unless Pookie said so; "stop answering my calls" turns it off again."""
+        import sound
         import whatsapp
         self.wa = whatsapp.WhatsApp(self.confirm)
-        seen, since = None, 0.0
+        beats, began, told = [], 0.0, False
         while True:
-            time.sleep(2)
+            time.sleep(0.8)
             if not SETTINGS.get("answer_calls") or self.in_call or self.pending or self.full:
-                seen = None
+                beats, began, told = [], 0.0, False
+                continue
+            try:
+                heard = sound.heard(0.4) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            beats = (beats + [any(k.startswith("whatsapp") and v > 0.01 for k, v in heard.items())])[-6:]
+            if sum(beats) < 3 and not began:
+                continue
+            if not began:
+                began = time.time()
+                log.info("WhatsApp is making a ringing sound")
+            if not any(beats):  # the sound stopped: answered elsewhere or the caller gave up
+                beats, began, told = [], 0.0, False
                 continue
             try:
                 who = self.wa.incoming()
             except Exception:  # noqa: BLE001
-                continue
-            if not who:
-                seen = None
-                continue
-            if seen is None:
-                seen, since = who, time.time()
-                log.info("a call is ringing")
-                continue
-            if time.time() - since >= 7:  # a few rings, in case Pookie picks up themselves
-                seen = None
+                who = None
+            if who and time.time() - began >= 7:  # a few rings, in case Pookie picks up themselves
+                beats, began, told = [], 0.0, False
                 log.info("answering the call for Pookie")
                 self._call(who, "", incoming=True)
+            elif not who and not told and time.time() - began > 6:
+                told = True
+                log.info("ringing, but no Accept button found; WhatsApp shows: %s", self.wa.labels())
 
     def _esc_ends_call(self):
         while self.in_call:
@@ -428,9 +471,16 @@ class App:
             time.sleep(15)
             try:
                 got = self._cloud("/api/pc/take")
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError) as e:
+                if not self.phone_down:
+                    log.info("phone tasks: can't reach the online copy (%s)", type(e).__name__)
+                self.phone_down = True
                 continue
+            if got is None and not self.phone_down:
+                log.info("phone tasks: the online copy said no (check FRIDAY_URL and the passcode)")
+            self.phone_down = got is None
             for task in (got or {}).get("tasks", [])[:2]:
+                log.info("a task came from the phone")
                 problem = self.start_job(task)
                 self.ui.put(lambda t=task: self.note("From your phone: " + t[:60], 8))
                 if self.jobs.all and not self.jobs.all[-1].phone and self.jobs.all[-1].goal == task:

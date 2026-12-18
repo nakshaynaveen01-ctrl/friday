@@ -211,6 +211,34 @@ def test_slim_tools_keep_every_tool_and_shrink_the_request():
     print("slim tools ok")
 
 
+def _bubble_patterns():
+    import re
+    src = open(os.path.join(os.path.dirname(__file__), "bubble.py"), encoding="utf-8").read()  # read, not imported: importing it would open the orb
+    ns = {}
+    exec("import re\n" + re.search(r"^TASK_WORDS = .*?re\.I\)\nDIRECT = .*?re\.I\)\n.*?\nSUPERSEDE = .*?re\.I\)\n", src, re.M | re.S).group(0), ns)
+    return ns["TASK_WORDS"], ns["DIRECT"], ns["SUPERSEDE"]
+
+
+def test_work_goes_to_the_background_and_direct_actions_do_not():
+    task, direct, _ = _bubble_patterns()
+
+    def bg(t):
+        return len(t.split()) >= 5 and bool(task.search(t)) and not direct.search(t)
+    for t in ["research the top five dashcam suppliers on alibaba", "find me ten people on linkedin who are good investors", "organise my downloads folder by file type", "download all the invoices from my email"]:
+        assert bg(t), t
+    for t in ["open youtube and play lofi", "click the blue button on this page", "type hello in the box here", "what is the weather today in london", "close this tab"]:
+        assert not bg(t), t
+    print("background routing ok")
+
+
+def test_a_new_request_supersedes_the_running_one():
+    _, _, sup = _bubble_patterns()
+    for t, rest in [("actually do the download instead please", "do the download instead please"), ("no instead search for cheap flights to goa", "search for cheap flights to goa"), ("scratch that, open my calendar now", "open my calendar now")]:
+        assert sup.match(t).group(2) == rest, t
+    assert not sup.match("never mind") and not sup.match("what is actually going on with the weather")
+    print("supersede ok")
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass
