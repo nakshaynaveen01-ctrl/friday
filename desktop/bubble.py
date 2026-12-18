@@ -60,10 +60,14 @@ GREETINGS = ["Yes, Pookie?", "I'm up.", "Here, Pookie.", "Listening."]
 FILLERS = ["One sec.", "Let me check.", "On it."]
 
 
+ANSWER_CALLS = re.compile(r"\b(?:(stop|don'?t|do not|no more)\W+(?:answering|answer|picking up|pick up)|(?:answer|pick up|take)\W+(?:all )?my (?:whatsapp )?calls?)\b(?:\W+my (?:whatsapp )?calls?)?", re.I)
+
+
 class App:
     def __init__(self):
         self.state, self.ui, self.pending = "off", queue.Queue(), None
         self.in_call, self.call_stop = False, threading.Event()
+        self.wa = None
         self.root = tk.Tk()
         self.root.title("Friday bubble")
         self.root.overrideredirect(True)
@@ -89,6 +93,7 @@ class App:
         threading.Thread(target=hands.load_apps, daemon=True).start()
         threading.Thread(target=self._reminders, daemon=True).start()
         threading.Thread(target=self._phone, daemon=True).start()
+        threading.Thread(target=self._watch_calls, daemon=True).start()
         self._tick()
 
     # ---- called from other threads ----
@@ -120,6 +125,12 @@ class App:
         self.mouth.say(random.choice(GREETINGS))
 
     def heard(self, text, woke=True, sure=True):
+        m = ANSWER_CALLS.search(text)
+        if m:  # a standing setting, so only her own words change it
+            SETTINGS["answer_calls"] = not m.group(1)
+            save_settings()
+            self.mouth.say("Okay. I'll pick up your WhatsApp calls after a few rings, take a message and tell you. Say stop answering my calls to turn it off." if not m.group(1) else "Okay, I won't answer your calls.")
+            return
         if stops(text) or CANCEL.match(text):
             if self.pending:
                 self.pending["done"].set()
@@ -182,17 +193,18 @@ class App:
         threading.Thread(target=self._call, args=(name, purpose), daemon=True).start()
         return "Asking Pookie to confirm the call. Say nothing more."
 
-    def _call(self, name, purpose):
+    def _call(self, name, purpose, incoming=False):
         import call as callmod
         import listen
         import loopback
         import whatsapp
-        while self.agent.busy or self.mouth.speaking:
-            time.sleep(0.2)
-        why = purpose.strip() or "a quick hello"
-        if not self.confirm(f"Call {name} on WhatsApp about {why}? I'll tell them I'm your AI assistant."):
-            self.mouth.say("Okay, I won't call.")
-            return
+        if not incoming:
+            while self.agent.busy or self.mouth.speaking:
+                time.sleep(0.2)
+            why = purpose.strip() or "a quick hello"
+            if not self.confirm(f"Call {name} on WhatsApp about {why}? I'll tell them I'm your AI assistant."):
+                self.mouth.say("Okay, I won't call.")
+                return
         self.in_call, self.ears.open = True, False
         self.call_stop.clear()
         source = None
@@ -201,10 +213,11 @@ class App:
             if source.error:
                 raise RuntimeError("I couldn't listen to the call sound: " + source.error)
             threading.Thread(target=self._esc_ends_call, daemon=True).start()
-            self.note(f"On a call with {name}. Esc or click me to end it.", 600)
+            self.note(f"{'Answering a call from' if incoming else 'On a call with'} {name}. Esc or click me to end it.", 600)
             c = callmod.Call(source=source, speak=self.mouth.say, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
-                             think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=whatsapp.WhatsApp(self.confirm))
-            summary = c.run(name, purpose)
+                             think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=self.wa if incoming else whatsapp.WhatsApp(self.confirm), caller=name if incoming else "",
+                             max_secs=240 if incoming else 420, idle_secs=20 if incoming else 30)
+            summary = c.answer() if incoming else c.run(name, purpose)
             log.info("call: ended=%s, they spoke %d times, I spoke %d times, call sound peaks %s", c.ended or "?", sum(w == "them" for w, _ in c.talk), sum(w == "me" for w, _ in c.talk), source.peaks())
         except Exception as e:  # noqa: BLE001
             log.exception("call failed")
@@ -218,6 +231,33 @@ class App:
         self.note(summary[:200], 30)
         self.mouth.say(summary)
         log.info("call finished")
+
+    def _watch_calls(self):
+        """With "answer my calls" on, and the laptop otherwise free, an incoming WhatsApp call is picked up after a few rings and Friday takes a message.
+        Off unless Pookie said so; "stop answering my calls" turns it off again."""
+        import whatsapp
+        self.wa = whatsapp.WhatsApp(self.confirm)
+        seen, since = None, 0.0
+        while True:
+            time.sleep(2)
+            if not SETTINGS.get("answer_calls") or self.in_call or self.pending or self.full:
+                seen = None
+                continue
+            try:
+                who = self.wa.incoming()
+            except Exception:  # noqa: BLE001
+                continue
+            if not who:
+                seen = None
+                continue
+            if seen is None:
+                seen, since = who, time.time()
+                log.info("a call is ringing")
+                continue
+            if time.time() - since >= 7:  # a few rings, in case Pookie picks up themselves
+                seen = None
+                log.info("answering the call for Pookie")
+                self._call(who, "", incoming=True)
 
     def _esc_ends_call(self):
         while self.in_call:
