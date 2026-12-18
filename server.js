@@ -952,7 +952,10 @@ async function waReply(from, text) {
   } else {
     try {
       const [history, summary] = await Promise.all([mem.recentMessages(channel, 7).catch(() => []), mem.getSummary(channel).catch(() => '')]);
-      ({ reply } = await chat({ messages: [...history, { role: 'user', content: text }], summary }));
+      for (let attempt = 0; ; attempt++) { // a brain hiccup (Gemini 503 "high demand") usually clears in seconds: try again before telling her it broke
+        try { ({ reply } = await chat({ messages: [...history, { role: 'user', content: text }], summary })); break; }
+        catch (e) { if (attempt >= 2) throw e; console.warn(`[whatsapp] brain failed (${String(e.message).slice(0, 120)}), retrying`); await new Promise((ok) => setTimeout(ok, 4000)); }
+      }
     } catch (e) {
       console.error('[whatsapp] chat failed', e.message);
       // Not saved to history, so a failed turn is never answered twice later.

@@ -25,6 +25,8 @@ from web import Web
 # What can be done again later without asking a model: only things named in words, on the real screen. Typed text, music, files and the background browser never.
 REPLAY = {"click": ("name",), "open_app": ("name",), "open_url": ("url",), "press_keys": ("keys", "times"), "scroll": ("direction", "amount"),
           "switch_window": ("name",), "search_web": ("query", "site")}
+# Phoning is offered to the model only when Pookie's own words ask for a call to somebody; otherwise it kept picking it and asking "call who?" questions that swallowed real commands.
+CALLING = re.compile(r"\b(call|phone|ring|dial)\b(?!\s+(me|it|that|this|back|off|stop|mode|about|for|is|was|from|the (police|bank)|my (phone|mom|mum|dad))\b)\s+\w+", re.I)
 HANDS = {"click": hands.click, "click_at": hands.click_at, "type_text": hands.type_text, "press_keys": hands.press_keys,
          "scroll": hands.scroll, "switch_window": hands.switch_window, "open_app": hands.open_app, "open_url": hands.open_url,
          "search_web": hands.search_web}
@@ -677,6 +679,10 @@ class Agent:
         self.memory.newest = r  # "no, wrong" takes it away again
         return out
 
+    @staticmethod
+    def _tools_for(text):
+        return True if CALLING.search(text) else [t for t in TOOLS if t["function"]["name"] != "call_whatsapp"]
+
     def _opening(self, text, did=(), look=""):
         return [{"role": "system", "content": PROMPT + time.strftime("\nNow: %A %d %B %Y, %H:%M.") + knows.about(text) + self.memory.hints(text) + self._news(text)}, *self.history[-6:],
                 {"role": "user", "content": f"{text}\n\n[Active window: {hands.active_title()}]"
@@ -702,7 +708,7 @@ class Agent:
 
         def go():
             try:
-                fut.set_result(self._llm(msgs, tools=False if chat else True))
+                fut.set_result(self._llm(msgs, tools=False if chat else self._tools_for(text)))
             except BaseException as e:  # noqa: BLE001  (Stopped, Offline, anything: the normal path will meet it again)
                 fut.set_exception(e)
         threading.Thread(target=go, daemon=True).start()
@@ -751,7 +757,7 @@ class Agent:
                 if hands._task:
                     hands._task["said"] += " " + more
                 msgs.append({"role": "user", "content": f"(Pookie just said, while you were working) {more}"})
-            msg = (not _step and not did and self._spec_use(text, msgs, False)) or self._llm(msgs)
+            msg = (not _step and not did and self._spec_use(text, msgs, False)) or self._llm(msgs, self._tools_for(said))
             calls = msg.get("tool_calls") or []
             if not calls:
                 if steps and not bad:
