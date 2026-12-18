@@ -113,6 +113,7 @@ class App:
         threading.Thread(target=self._watch_calls, daemon=True).start()
         threading.Thread(target=self._harvest_contacts, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
+        threading.Thread(target=self._keep_brain, daemon=True).start()
         self._tick()
 
     # ---- called from other threads ----
@@ -352,6 +353,42 @@ class App:
                 told = True
                 log.info("ringing, but no Accept button found; windows: %s; buttons: %s", self.wa.windows_seen(), self.wa.labels())
 
+    def _keep_brain(self):
+        """FreeLLMAPI (Friday's models) is started if it isn't running and checked every 30 seconds; down or stuck, it is started again (minimised)."""
+        import brain
+        base = ENV.get("FREELLM_URL", "http://localhost:31415")
+        exe = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "freellmapi-desktop", "FreeLLMAPI.exe")
+        if not ("localhost" in base or "127.0.0.1" in base) or not os.path.exists(exe):
+            return
+        url, key = base.replace("localhost", "127.0.0.1").rstrip("/") + "/v1/models", ENV.get("FREELLM_KEY", "")
+
+        def probe():
+            try:
+                return httpx.get(url, headers={"Authorization": f"Bearer {key}"}, timeout=3).status_code < 500
+            except httpx.HTTPError:
+                return False
+
+        def running():
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq FreeLLMAPI.exe", "/NH"], capture_output=True, text=True, creationflags=0x08000000).stdout
+            return "FreeLLMAPI.exe" in out
+
+        def launch():
+            info = subprocess.STARTUPINFO()
+            info.dwFlags, info.wShowWindow = 1, 7  # minimised, without taking focus
+            subprocess.Popen([exe], startupinfo=info, close_fds=True)
+
+        def kill():
+            subprocess.run(["taskkill", "/F", "/IM", "FreeLLMAPI.exe"], capture_output=True, creationflags=0x08000000)
+            time.sleep(2)
+
+        b = brain.Brain(probe, running, launch, kill, log=log.info)
+        while True:
+            try:
+                b.check()
+            except Exception:  # noqa: BLE001
+                log.exception("brain check failed")
+            time.sleep(30)
+
     def _watchdog(self):
         """Every 10 seconds: is the listening loop alive? If it has stopped or gone quiet for over 10 s, a fresh one takes over."""
         time.sleep(40)
@@ -498,12 +535,19 @@ class App:
         self.doing = label
         self.note(label)
 
-    def answer(self, text):
+    def answer(self, text, spoken=False):
         if self.agent.stop_flag:  # told to stop: be quiet about it
             return
         self.note("", 2)
-        self.mouth.say(text)
+        if not spoken:  # (a streamed answer was already said sentence by sentence)
+            self.mouth.say(text)
         self.ears.barge.keep()
+
+    def ack(self):
+        """An instant "On it" for a request that takes a moment."""
+        if time.time() - getattr(self, "filled", 0) > 5 and not self.mouth.speaking:
+            self.filled = time.time()
+            self.mouth.say(random.choice(("On it.", "On it, Pookie.", "Sure, on it.")))
 
     # ---- background jobs ----
     def _worker(self, job, jobs):

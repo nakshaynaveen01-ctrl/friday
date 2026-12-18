@@ -368,6 +368,206 @@ def test_phase1_live_bar_shows_words_then_fades_after_three_seconds():
     print("live bar logic ok")
 
 
+def _agent_with(models, ask):
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+    import agent
+    a = agent.Agent.__new__(agent.Agent)
+    a.job, a.stop_flag, a.pool = None, False, ThreadPoolExecutor(6)
+    a.routes = [{"url": "http://127.0.0.1:1/x", "key": "k", "model": m, "effort": "low", "sees": True, "rest": 0.0, "err": ""} for m in models]
+    a._check, a._sign, a._ask = (lambda: None), (lambda m: None), ask
+    a.last_model, a.last_failed = "", 0
+    return a, _t
+
+
+def test_phase2_cooldowns_follow_the_kind_of_failure():
+    import brain
+    assert brain.cooldown("429") == 20 and brain.cooldown("429", "7") == 7 and brain.cooldown("429", None, "All models exhausted: 1 route") == 30
+    assert brain.cooldown("429", None, "rate limit, retry in 12 s") == 12
+    assert brain.cooldown("503") == 60 and brain.cooldown("ReadTimeout") == 45 and brain.cooldown("ConnectError") == 10
+    assert brain.cooldown("413") == 120 and brain.cooldown("400") == 60
+    print("cooldowns ok")
+
+
+def test_phase2_failover_goes_to_the_next_model_at_once_and_never_retries_the_same():
+    import time as _t
+    calls = []
+
+    def ask(r, messages, tools=True):
+        calls.append(r["model"])
+        if r["model"] in ("a", "b"):
+            r["rest"], r["err"] = _t.time() + 20, "429"
+            return None
+        return {"content": "hello"}
+    a, _ = _agent_with(["a", "b", "c", "d"], ask)
+    t0 = _t.time()
+    msg = a._llm([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}])
+    assert msg["content"] == "hello" and calls == ["a", "b", "c"] and a.last_model == "c" and a.last_failed == 2, (calls, a.last_model)
+    assert _t.time() - t0 < 1.0, "failover must not wait"
+    # the models that failed rest, so the next request goes straight to the one that works
+    calls.clear()
+    a._llm([{"role": "user", "content": "again"}])
+    assert calls == ["c"], calls
+    # everything failing: each model is tried once, then a clear error
+    calls.clear()
+    a2, _ = _agent_with(["a", "b", "c"], lambda r, m, tools=True: (calls.append(r["model"]), r.update(rest=_t.time() + 60, err="503"), None)[-1])
+    import agent
+    try:
+        a2._llm([{"role": "user", "content": "x"}])
+        raise SystemExit("should have raised")
+    except agent.Offline:
+        raise SystemExit("not offline")
+    except RuntimeError as e:
+        assert "busy" in str(e)
+    assert sorted(calls) == ["a", "b", "c"], calls
+    print("failover ok")
+
+
+def test_phase2_when_every_model_is_resting_the_one_nearest_to_ready_is_tried_anyway():
+    import time as _t
+    calls = []
+
+    def ask(r, messages, tools=True):
+        calls.append(r["model"])
+        return {"content": "worked"} if r["model"] == "b" else None
+    a, _ = _agent_with(["a", "b"], ask)
+    a.routes[0]["rest"] = _t.time() + 50
+    a.routes[1]["rest"] = _t.time() + 30   # both resting; b is nearer to ready
+    assert a._llm([{"role": "user", "content": "hi"}])["content"] == "worked" and calls[0] == "b", calls
+    print("last resort ok")
+
+
+def test_phase2_a_slow_model_is_joined_by_the_next_and_the_fast_answer_wins():
+    import time as _t
+
+    def ask(r, messages, tools=True):
+        if r["model"] == "slow":
+            _t.sleep(3)
+            return {"content": "late"}
+        return {"content": "quick"}
+    a, _ = _agent_with(["slow", "fast"], ask)
+    t0 = _t.time()
+    assert a._llm([{"role": "user", "content": "hi"}])["content"] == "quick" and _t.time() - t0 < 2.0
+    print("hedge ok")
+
+
+def test_phase2_hard_thinking_uses_the_big_models_first():
+    a, _ = _agent_with(["qwen3.8-27b", "gemini-3.1-flash-lite", "gpt-oss-120b", "gemma-4-31b-it"], lambda r, m, tools=True: None)
+    assert [r["model"] for r in a._ordered("think")][:3] == ["gpt-oss-120b", "gemma-4-31b-it", "qwen3.8-27b"]
+    assert [r["model"] for r in a._ordered("fast")][0] == "qwen3.8-27b"
+    import agent
+    assert agent.Agent._kind("write a long email draft to the dean") == "think" and agent.Agent._kind("open youtube") == "fast"
+    print("tiers ok")
+
+
+def test_phase2_only_the_tools_for_the_kind_of_request_are_sent():
+    import agent
+    import brain
+    for text, kind in [("play some lofi on spotify", "music"), ("send a whatsapp message to Ravi", "messaging"), ("rename the files in my downloads folder", "files"),
+                       ("what is on my calendar tomorrow", "accounts"), ("open the settings window", "pc"), ("what does photosynthesis mean", "question")]:
+        assert brain.classify(text) == kind, (text, brain.classify(text))
+    assert brain.classify("do the thing with the stuff") is None
+    full = len(agent.TOOLS)
+    names = lambda text: {t["function"]["name"] for t in brain.pick_tools(brain.classify(text), agent.TOOLS)}  # noqa: E731
+    assert "play" in names("play lofi") and "call_whatsapp" not in names("play lofi") and len(names("play lofi")) < full * 0.6
+    assert "call_whatsapp" in {t["function"]["name"] for t in brain.pick_tools("messaging", agent.TOOLS, allow_call=True)}
+    assert len(brain.pick_tools(None, agent.TOOLS)) == full - 1  # unknown kind: everything except the call tool
+    print("tool routing ok")
+
+
+def test_phase2_a_request_is_kept_under_the_size_limit():
+    import brain
+    big = "x" * 3000
+    msgs = [{"role": "system", "content": "S" * 2000}] + [m for i in range(12) for m in ({"role": "user", "content": f"q{i} " + big}, {"role": "assistant", "content": f"a{i} " + big})] + \
+           [{"role": "user", "content": "newest question"}]
+    out = brain.fit(msgs, limit=16000)
+    assert out[0]["content"].startswith("SSSS") and out[-1]["content"] == "newest question", "system and newest stay"
+    assert sum(len(m["content"]) for m in out) <= 16000 + 200 and len(out) < len(msgs)
+    tool = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}, {"role": "tool", "tool_call_id": "1", "content": "y" * 9000}]
+    assert len(brain.fit(tool, limit=16000)[3]["content"]) < 1600  # long tool output is cut
+    print("size limit ok")
+
+
+def test_phase2_streamed_text_becomes_sentences_to_speak():
+    import brain
+    sp, said = brain.Sentences(), []
+    for piece in ["Sure, I can ", "do that. Let me ", "think about it", ". The answer is 42", ". Done!"]:
+        said += sp.feed(piece)
+    said.append(sp.rest())
+    assert said == ["Sure, I can do that.", "Let me think about it.", "The answer is 42.", "Done!"], said
+    lines = ['data: {"choices":[{"delta":{"content":"Hel"}}]}', "", 'data: {"choices":[{"delta":{"content":"lo"}}]}', 'data: {"choices":[{"delta":{"tool_calls":[{"x":1}]}}]}', "data: [DONE]", 'data: {"choices":[{"delta":{"content":"never"}}]}']
+    assert list(brain.sse_deltas(lines)) == ["Hel", "lo", None]
+    print("sentences ok")
+
+
+class _Stream:
+    def __init__(self, status, lines=(), fail_after=None):
+        self.status_code, self.headers, self.text, self.lines, self.fail_after = status, {}, "", lines, fail_after
+
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return b""
+
+    def iter_lines(self):
+        import httpx
+        for i, line in enumerate(self.lines):
+            if self.fail_after is not None and i >= self.fail_after:
+                raise httpx.ReadTimeout("stalled")
+            yield line
+
+
+def _sse(*pieces):
+    import json
+    return [f"data: {json.dumps({'choices': [{'delta': {'content': p}}]})}" for p in pieces] + ["data: [DONE]"]
+
+
+def _chat_agent(streams):
+    a, _ = _agent_with(["m1", "m2"], lambda r, m, tools=True: None)
+    spoken = []
+    a.app = types.SimpleNamespace(mouth=types.SimpleNamespace(say=spoken.append))
+    a.http = types.SimpleNamespace(stream=lambda method, url, **kw: streams.pop(0))
+    a._spoke = False
+    a._plain_end = lambda t: t
+    return a, spoken
+
+
+def test_phase2_the_answer_is_spoken_sentence_by_sentence_while_it_streams():
+    a, spoken = _chat_agent([_Stream(200, _sse("Sure, ", "I can help. ", "First, open it. ", "Then press go."))])
+    out = a._chat_stream("how do I use this app", [{"role": "user", "content": "x"}])
+    assert spoken == ["Sure, I can help.", "First, open it.", "Then press go."] and out == " ".join(spoken) and a._spoke, (spoken, out)
+    # a model that wants a tool, or answers [tools], says nothing and hands over
+    a, spoken = _chat_agent([_Stream(200, _sse("[tools]"))])
+    assert a._chat_stream("open the thing please", [{"role": "user", "content": "x"}]) is None and spoken == []
+    # a rate limit moves to the next model; a stall after speaking never repeats words from another model
+    a, spoken = _chat_agent([_Stream(429), _Stream(200, _sse("Okay, got it. ", "One more thing here. ", "And more."), fail_after=2)])
+    out = a._chat_stream("tell me something nice today", [{"role": "user", "content": "x"}])
+    assert spoken == ["Okay, got it."] or spoken[:1] == ["Okay, got it."], spoken
+    assert a.routes[0]["rest"] > 0 and a.routes[0]["err"] == "429"
+    print("streamed speech ok:", spoken)
+
+
+def test_phase2_freellmapi_is_started_when_down_and_not_in_a_loop():
+    import brain
+    clock, state, log = [0.0], {"up": False, "alive": False}, []
+    b = brain.Brain(lambda: state["up"], lambda: state["alive"], lambda: log.append("launch"), lambda: log.append("kill"), clock=lambda: clock[0])
+    assert b.check() == "started" and log == ["launch"]
+    clock[0] += 30
+    assert b.check() == "waiting"                      # given time to come up
+    state["up"] = True; clock[0] += 40
+    assert b.check() == "ok"
+    # running but not answering: three misses, then it is stopped and started again
+    state["up"], state["alive"] = False, True
+    clock[0] += 30
+    assert [b.check() for _ in range(3)] == ["waiting", "waiting", "restarted"] and log[-2:] == ["kill", "launch"], log
+    # it keeps dying: after three starts in ten minutes Friday stops trying for a while
+    for _ in range(6):
+        clock[0] += 70
+        state["alive"] = False
+        r = b.check()
+    assert r in ("gave up", "waiting") and log.count("launch") <= 3, (r, log)
+    print("keepalive ok:", log)
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass

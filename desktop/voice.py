@@ -607,8 +607,8 @@ class Ears(threading.Thread):
         rest = (text[call.end():] if call else text).strip(" ,.!?-") if woke else text  # whatever was said before "Hey Friday" wasn't for her
         if not stops(rest) and self.app.mouth.echo(text):
             return
-        if self.strict_echo and not (call or addressed(text) or stops(rest)):  # she was speaking: talk that isn't for her doesn't stop her, and she carries on
-            log.info("ignored while speaking: not addressed to Friday")
+        if self.strict_echo and not (call or addressed(text) or stops(rest) or voice_id.is_owner(audio)):  # she was speaking: she stops for Pookie's own voice, or for her name; other voices and her own echo don't stop her, and she carries on
+            log.info("ignored while speaking: not Pookie's voice and not addressed to Friday")
             return
         if not direct and rest:  # she woke up and there is more: read it properly
             better = text

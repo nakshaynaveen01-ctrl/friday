@@ -9,6 +9,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 
 import httpx
 
+import brain
 import hands
 import claude
 import files
@@ -222,6 +223,7 @@ class Agent:
         self.handed = self.studying = self.told = False
         self.put = set()
         self._spec = None
+        self._spoke = False
         self.sure = True
         self.last_at = 0.0
         self.app, self.history, self.busy, self.stop_flag, self.extra = app, [], False, False, []
@@ -235,7 +237,12 @@ class Agent:
         self.routes = [{"url": u, "key": k, "model": m, "effort": e, "sees": s, "rest": 0.0} for u, k, m, e, s in (
             (local, lk, "gpt-oss-120b", "low", False), (local, lk, "qwen3.8-27b", "low", False), (local, lk, "openai-gpt-oss-20b", "low", False),
             (local, lk, "gpt-oss-20b", "low", False), (google, gk, "gemini-3.1-flash-lite", "minimal", True),
-            (local, lk, "gemini-3.5-flash-lite", "minimal", True), (google, gk, "gemini-flash-lite-latest", "minimal", True)) if k]
+            (local, lk, "gemini-3.5-flash-lite", "minimal", True), (google, gk, "gemini-flash-lite-latest", "minimal", True),
+            # one more to fall back on (the fallback order is this list, top to bottom). Tried and left out: gemini-3.8-flash and gemini-3.5-flash
+            # (20 s hangs through the gateway) and gemini-2.5-flash-lite (404).
+            (local, lk, "gemma-4-31b-it", "low", False)) if k]
+        self.last_model, self.last_failed = "", 0
+        self.local_url = local
 
     def work_alone(self):
         """A background job: the same hands as always, but only in its own browser window, and with nobody to ask."""
@@ -468,49 +475,91 @@ class Agent:
         elif not tools:
             body["max_tokens"] = 700
         began = time.time()
+        retry, said = None, ""
         try:
             res = self.http.post(r["url"], headers={"Authorization": f"Bearer {r['key']}"}, timeout=60 if self.job else 12, json=body)
             if res.status_code == 200:
                 msg = res.json()["choices"][0]["message"]
                 if msg.get("content") or msg.get("tool_calls"):
-                    log.info("%s answered in %.1f s", r["model"], time.time() - began)
+                    log.info("%s ok in %.1f s", r["model"], time.time() - began)
+                    r["err"] = ""
                     return msg
                 err = "empty answer"
             else:
-                err = str(res.status_code)
+                err, retry, said = str(res.status_code), res.headers.get("retry-after"), res.text[:300]
         except (httpx.HTTPError, KeyError, IndexError, ValueError) as e:
             err = type(e).__name__
-        r["rest"], r["err"] = time.time() + (20 if err == "429" else 3 if err == "ConnectError" else 60), err
+        rest = brain.cooldown(err, retry, said)
+        r["rest"], r["err"] = time.time() + rest, err
         if err in ("ConnectError", "ConnectTimeout") and "127.0.0.1" in r["url"]:  # the local server isn't running: every model on it is out, and stays out for a while
             for other in self.routes:
                 if other["url"] == r["url"]:
-                    other["rest"] = max(other["rest"], time.time() + 90)
-        log.warning("%s: %s after %.1f s", r["model"], err, time.time() - began)
+                    other["rest"] = max(other["rest"], time.time() + brain.LOCAL_DOWN)
+        log.warning("%s: %s after %.1f s (resting %d s)", r["model"], err, time.time() - began, rest)
         return None
 
-    def _llm(self, messages, tools=True):
-        """Free models only; Claude is asked on purpose, in _ask_claude. The quickest goes first; if it hasn't answered in a moment, the next one joins the race."""
+    def _ordered(self, kind="fast"):
+        """The models in the order to try them: for hard thinking and writing the big ones first, otherwise the quick ones."""
+        if kind != "think":
+            return list(self.routes)
+        big = ["gpt-oss-120b", "gemma-4-31b-it", "qwen3.8-27b"]
+        return sorted(self.routes, key=lambda r: big.index(r["model"]) if r["model"] in big else 99)
+
+    def _llm(self, messages, tools=True, kind="fast"):
+        """Free models only; Claude is asked on purpose, in _ask_claude. Failover: the first model that is not resting goes first; if it fails it rests (see
+        brain.cooldown) and the next one starts at once, never the same one again for this request; if one is just slow, the next joins the race after a moment."""
         pictures = any(isinstance(m.get("content"), list) for m in messages)
         self._sign(messages)
-        messages = json.loads(json.dumps(messages))
-        usable = [r for r in self.routes if r["sees"] or not pictures]
-        for _attempt in range(2):
-            line = [r for r in usable if r["rest"] < time.time()] or list(usable)
-            running, end = set(), time.time() + 25
-            while (line or running) and time.time() < end:
-                self._check()
-                if line:
-                    running.add(self.pool.submit(self._ask, line.pop(0), messages, tools))
-                done, running = wait(running, timeout=(0.9 if tools else 0.7) if line else 0.5, return_when=FIRST_COMPLETED)
-                for f in done:
-                    if f.result():
-                        return f.result()
-            time.sleep(1)
-        if any(r.get("err") == "ConnectError" for r in usable if "127.0.0.1" not in r["url"]):
+        messages = brain.fit(json.loads(json.dumps(messages)))
+        pool = [r for r in self._ordered(kind) if r["sees"] or not pictures]
+        began, end = time.time(), time.time() + 25
+        tried, running, launched, failed = set(), {}, 0.0, 0
+        hedge = 0.9 if tools else 0.7
+        while time.time() < end:
+            self._check()
+            now = time.time()
+            ready = [r for r in pool if id(r) not in tried and r["rest"] <= now]
+            if ready and (not running or now - launched >= hedge):
+                r = ready[0]
+                tried.add(id(r))
+                running[self.pool.submit(self._ask, r, messages, tools)] = r
+                launched = now
+            elif not running:
+                left = [r for r in pool if id(r) not in tried]
+                if left:
+                    soonest = min(left, key=lambda r: r["rest"])
+                    if soonest["rest"] - now <= 3:
+                        time.sleep(min(0.25, max(soonest["rest"] - now, 0.05)))
+                        continue
+                    tried.add(id(soonest))  # all of them are resting: the one nearest to ready is tried anyway, rather than giving up at once
+                    running[self.pool.submit(self._ask, soonest, messages, tools)] = soonest
+                    launched = now
+                elif failed and time.time() < end - 4:
+                    tried = {i for i in tried if next(x for x in pool if id(x) == i)["rest"] > now + 4}  # one whose rest is nearly over may go again
+                    if len(tried) == len(pool):
+                        break
+                    continue
+                else:
+                    break
+            done, _ = wait(list(running), timeout=0.15 if ready and (now - launched) < hedge else hedge, return_when=FIRST_COMPLETED)
+            for f in done:
+                r = running.pop(f)
+                msg = f.result()
+                if msg:
+                    self.last_model, self.last_failed = r["model"], failed
+                    log.info("answered by %s in %.1f s (%d tried first)", r["model"], time.time() - began, failed)
+                    return msg
+                failed += 1
+        if any(self._remote_down(r) for r in pool if id(r) in tried):
             for r in self.routes:  # they weren't busy, the Wi-Fi was gone: try them all again next time
                 r["rest"] = 0.0
             raise Offline
+        log.warning("no model answered: %d tried in %.1f s", len(tried), time.time() - began)
         raise RuntimeError("all my free brains are busy, ask me again in a minute")
+
+    @staticmethod
+    def _remote_down(r):
+        return r.get("err") in ("ConnectError", "ConnectTimeout") and "127.0.0.1" not in r["url"]
 
     def _ask_friday(self, text):
         msgs = self.history[-6:] + [{"role": "user", "content": text}]
@@ -606,16 +655,18 @@ class Agent:
 
     def run(self, text, did=(), sure=True):
         began = time.time()
-        self.busy, self.stop_flag, self.extra, self.told = True, False, [], False
+        self.busy, self.stop_flag, self.extra, self.told, self._spoke = True, False, [], False, False
         self.app.set_state("thinking")
         try:
             hands.begin(text)
             self.sure = sure  # it is certainly Pookie talking to her: there is always an answer
+            if sure and not did and not self._just_talk(text):
+                self.app.ack()  # an instant "On it" for anything that takes a moment (not for plain talk)
             waiting = threading.Timer(1.0, self.app.filler)  # never a silence that feels like she didn't hear
             if sure:
                 waiting.start()
             try:
-                answer = (None if did or not self._just_talk(text) else self._chat(text)) or self._work(text, did)
+                answer = (None if did or not self._just_talk(text) else self._chat(text, stream=True)) or self._work(text, did)
             finally:
                 waiting.cancel()
             if FOR_CLAUDE.search(text) and not self.told:
@@ -646,7 +697,7 @@ class Agent:
         self._look_back(text, answer, time.time() - began)
         self.remember(text, answer)
         log.info("answered after %.1f s", time.time() - began)
-        self.app.answer(answer)
+        self.app.answer(answer, spoken=self._spoke)
         return answer
 
     def aside(self, text):
@@ -676,10 +727,81 @@ class Agent:
         return [{"role": "system", "content": CHAT + ("" if self.sure else CHAT_UNSURE) + time.strftime("\nNow: %A %d %B %Y, %H:%M.") + ("\nAbout them: " + " ".join(taught)[:600] if taught else "") + facts},
                 *({"role": m["role"], "content": m["content"][:350]} for m in self.history[-6:]), {"role": "user", "content": text}]
 
-    def _chat(self, text):
-        """Plain talk goes out with a small request: a fifth of the size, so the quick free models keep up and answer in about a second."""
+    def _chat_stream(self, text, msgs):
+        """Plain talk, spoken sentence by sentence while the model is still writing. Returns the answer (already said out loud), None to hand the request to the tools,
+        or False if no model could stream (then the normal way is used)."""
+        limit, first, said, tried = (60 if LONG.search(text) else 4), True, [], 0
+        body = {"messages": brain.fit(msgs), "stream": True, "temperature": 0.8, "max_tokens": 700}
+        for r in [r for r in self._ordered(self._kind(text)) if r["rest"] <= time.time()][:3]:
+            tried += 1
+            sp, held = brain.Sentences(), ""
+            began = time.time()
+            try:
+                with self.http.stream("POST", r["url"], headers={"Authorization": f"Bearer {r['key']}"}, timeout=httpx.Timeout(12.0), json={**body, "model": r["model"], "reasoning_effort": r["effort"]}) as res:
+                    if res.status_code != 200:
+                        res.read()
+                        rest = brain.cooldown(str(res.status_code), res.headers.get("retry-after"), res.text[:300])
+                        r["rest"], r["err"] = time.time() + rest, str(res.status_code)
+                        log.warning("%s: %s on a stream (resting %d s)", r["model"], res.status_code, rest)
+                        continue
+                    for piece in brain.sse_deltas(res.iter_lines()):
+                        self._check()
+                        if piece is None:  # it wants a tool: not plain talk
+                            return None
+                        if not said and not held and piece.lstrip().startswith("["):
+                            held = piece  # "[tools]" or "[not for me]": nothing is said until it is clear what it is
+                            continue
+                        if held:
+                            held += piece
+                            continue
+                        for sent in sp.feed(piece):
+                            sent = re.sub(r"[*_#`]+", "", sent).strip()
+                            if not sent or len(said) >= limit:
+                                continue
+                            if first and CLAIM.search(sent) and not UNDONE.search(sent) and not ASKED.match(text):
+                                log.info("a claim without doing: handed to the tools")
+                                return None
+                            first = False
+                            said.append(sent)
+                            self.app.mouth.say(sent)
+                    tail = held or sp.rest()
+                    if held or (tail and len(said) < limit):
+                        tail = re.sub(r"[*_#`]+", "", tail).strip()
+                        if "[tools]" in tail.lower():
+                            return None
+                        if held:
+                            return tail  # [not for me]: handled by the caller, not spoken
+                        if tail:
+                            if first and CLAIM.search(tail) and not UNDONE.search(tail) and not ASKED.match(text):
+                                return None
+                            said.append(tail)
+                            self.app.mouth.say(tail)
+            except (httpx.HTTPError, ValueError) as e:
+                rest = brain.cooldown(type(e).__name__)
+                r["rest"], r["err"] = time.time() + rest, type(e).__name__
+                log.warning("%s: %s on a stream (resting %d s)", r["model"], type(e).__name__, rest)
+                if said:
+                    break  # part of it was already said: never say it again from another model
+                continue
+            if said:
+                self._spoke, self.last_model = True, r["model"]
+                log.info("streamed by %s: first words after the model began in %.1f s total, %d sentences", r["model"], time.time() - began, len(said))
+                return self._plain_end(" ".join(said))
+        if said:
+            self._spoke = True
+            return self._plain_end(" ".join(said))
+        return False
+
+    def _chat(self, text, stream=False):
+        """Plain talk goes out with a small request: a fifth of the size, so the quick free models keep up and answer in about a second.
+        With stream=True (the orb's own voice) the answer is spoken sentence by sentence as it is written."""
         msgs = self._chat_msgs(text)
-        msg = self._spec_use(text, msgs, True) or self._llm(msgs, tools=False)
+        msg = self._spec_use(text, msgs, True)
+        if msg is None and stream:
+            out = self._chat_stream(text, msgs)
+            if out is None or isinstance(out, str):
+                return out
+        msg = msg or self._llm(msgs, tools=False, kind=self._kind(text))
         answer = (msg.get("content") or "").strip()
         if not answer or "[tools]" in answer.lower():
             return None
@@ -710,9 +832,33 @@ class Agent:
         self.memory.newest = r  # "no, wrong" takes it away again
         return out
 
+    def _tools_for(self, text, small=False):
+        """Only the tools for this kind of request: sorted by keywords, and by a small fast model only when `small` and the keywords can't tell."""
+        kind = brain.classify(text)
+        if kind is None and small:
+            kind = self._classify_small(text)
+        return brain.pick_tools(kind if kind in brain.GROUPS else None, TOOLS, allow_call=bool(CALLING.search(text)))
+
+    def _classify_small(self, text):
+        """One quick word from a small model for the requests the keywords can't sort. None if it is slow or unsure (then every tool is offered)."""
+        msgs = [{"role": "system", "content": "Sort the request into exactly ONE word: music, messaging, files, accounts, pc or question. music = play songs, volume. messaging = send or read messages, "
+                 "email, calls. files = files, folders, documents. accounts = calendar, reminders, notes, weather, news. pc = anything done on the computer screen. question = just asking something. "
+                 "Reply with the one word only."}, {"role": "user", "content": text[:300]}]
+        for r in self.routes:
+            if r["model"] in ("gpt-oss-20b", "openai-gpt-oss-20b", "qwen3.8-27b") and r["rest"] <= time.time():
+                try:
+                    msg = self.pool.submit(self._ask, r, msgs, False).result(timeout=2.5)
+                except Exception:  # noqa: BLE001
+                    return None
+                word = re.sub(r"[^a-z]", "", ((msg or {}).get("content") or "").lower().split(" ")[0]) if msg else ""
+                log.info("sorted by a small model: %s", word if word in brain.KINDS else "unsure")
+                return word if word in brain.KINDS else None
+        return None
+
     @staticmethod
-    def _tools_for(text):
-        return True if CALLING.search(text) else [t for t in TOOLS if t["function"]["name"] != "call_whatsapp"]
+    def _kind(text):
+        """Hard thinking and writing go to the big models; everything else to the quick ones."""
+        return "think" if DRAFT.search(text) or LONG.search(text) or len(text.split()) > 45 else "fast"
 
     def _timed_do(self, name, args, said, **kw):
         """One step with a time limit: if it hangs it is skipped (a read-only step is tried once more) and the model is told, so nothing freezes."""
@@ -761,7 +907,7 @@ class Agent:
 
         def go():
             try:
-                fut.set_result(self._llm(msgs, tools=False if chat else self._tools_for(text)))
+                fut.set_result(self._llm(msgs, tools=False if chat else self._tools_for(text), kind=self._kind(text)))
             except BaseException as e:  # noqa: BLE001  (Stopped, Offline, anything: the normal path will meet it again)
                 fut.set_exception(e)
         threading.Thread(target=go, daemon=True).start()
@@ -800,6 +946,7 @@ class Agent:
         began, end, bad, steps = time.time(), time.time() + TASK_LIMIT, 0, []
         copied, warned, acted = "", 0, bool(did)
         replay, replayable = [], not did
+        tools_now, kind_now = self._tools_for(text, small=True), self._kind(text)  # only this kind of request's tools; big models only for hard writing
         for _step in range(30):
             self._check()
             if time.time() > end:
@@ -810,7 +957,7 @@ class Agent:
                 if hands._task:
                     hands._task["said"] += " " + more
                 msgs.append({"role": "user", "content": f"(Pookie just said, while you were working) {more}"})
-            msg = (not _step and not did and self._spec_use(text, msgs, False)) or self._llm(msgs, self._tools_for(said))
+            msg = (not _step and not did and self._spec_use(text, msgs, False)) or self._llm(msgs, tools_now, kind_now)
             calls = msg.get("tool_calls") or []
             if not calls:
                 if steps and not bad:
