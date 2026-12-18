@@ -365,7 +365,7 @@ class Ears(threading.Thread):
             if self.record is not None:  # learning the owner's voice
                 self.record.append(c)
                 continue
-            if not SETTINGS["listening"] and not self.listen_now:
+            if not SETTINGS["listening"] and not self.listen_now or getattr(self.app, "in_call", False):  # on a call the microphone is WhatsApp's, and nothing the other person says is a command
                 pre.clear()
                 self.app.idle("off")
                 continue

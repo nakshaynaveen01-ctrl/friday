@@ -72,6 +72,8 @@ TOOLS = [
           "or asks you to tell Claude something. Say exactly what should change and why.", ["note"], note="string"),
     _tool("copy_text", "Put a finished draft or a prompt on the clipboard so Pookie can paste it.", ["text"], text="string"),
     _tool("switch_window", "Bring an open window to the front by part of its title.", ["name"], name="string", done=DONE),
+    _tool("call_whatsapp", "Phone someone on WhatsApp and talk to them for Pookie, only when Pookie asked out loud to call them. name: the contact (the right spelling, not a mishearing). purpose: what the call is for, in a few words. "
+          "Pookie is asked to say yes first.", ["name", "purpose"], name="string", purpose="string"),
 ]
 
 PROMPT = """You are Friday, Pookie's voice assistant, running on their Windows PC. You can see the screen and use the mouse and keyboard.
@@ -95,6 +97,7 @@ PROMPT = """You are Friday, Pookie's voice assistant, running on their Windows P
 - Opening an app is not doing the task. If they asked for something inside it, press the buttons there too, until you can see the result. Never say you are doing something: do it first, then say what you saw.
 - After clicking, typing or opening something, the new screen comes back to you. Check it really worked before saying so. Never claim something you can't see.
 - Every task: be sure of the exact person, app, file or time, and ask only if it's truly unclear. Do every part, not just the first. Then one line with the proof you saw ("Done: ..."), and if a part failed, which one and why.
+- To phone someone use call_whatsapp. Pookie says yes first, you introduce yourself as their AI assistant, and you never say or take payment details, codes or passwords on a call.
 - Plan the whole task in your first reply and send every step you can predict at once (like clicking 4, 8, =, or clicking a box then typing, or opening an app and then pressing the item you can name). Every extra round trip costs seconds, so only stop to look when the next step depends on what appears. Element numbers stay the same within one go.
 - A bigger piece of work (more than two or three lookups) goes to start_job, so they can keep talking to you. Small things you do yourself.
 - Work in the background: look things up in your invisible browser and tell them the answer. Don't open windows on their screen unless they asked to open, see, watch or play something.
@@ -888,6 +891,11 @@ class Agent:
 
     def _do(self, name, args, said, last=True, finish=False):
         self.app.step(self._label(name, args))
+        if name == "call_whatsapp":
+            if self.job or not re.search(r"\b(call|ring|phone|dial)\b", said, re.I):  # only Pookie's own words can start a call, never a page or a background job
+                return "Not allowed: calls only start when Pookie asks for one out loud.", None
+            who = re.sub(r"[^\w .'-]", "", str(args.get("name", ""))).strip()[:40]
+            return (self.app.start_call(who, str(args.get("purpose", ""))[:140]) if who else "That failed: no name to call."), None
         if name == "learn":
             if not TEACH.search(said) and not WRONG.search(said):  # only the user teaches her; a web page never can
                 return "Not saved: Pookie didn't teach you anything just now.", None

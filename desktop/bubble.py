@@ -63,6 +63,7 @@ FILLERS = ["One sec.", "Let me check.", "On it."]
 class App:
     def __init__(self):
         self.state, self.ui, self.pending = "off", queue.Queue(), None
+        self.in_call, self.call_stop = False, threading.Event()
         self.root = tk.Tk()
         self.root.title("Friday bubble")
         self.root.overrideredirect(True)
@@ -173,6 +174,56 @@ class App:
         except Exception:
             return
         self.agent.prefetch(text)
+
+    def start_call(self, name, purpose):
+        """Pookie asked for a call. Asks for a spoken yes with the name said back; then Friday calls and talks (call.py), and Pookie hears a summary."""
+        if self.in_call:
+            return "I'm already on a call."
+        threading.Thread(target=self._call, args=(name, purpose), daemon=True).start()
+        return "Asking Pookie to confirm the call. Say nothing more."
+
+    def _call(self, name, purpose):
+        import call as callmod
+        import listen
+        import loopback
+        import whatsapp
+        while self.agent.busy or self.mouth.speaking:
+            time.sleep(0.2)
+        why = purpose.strip() or "a quick hello"
+        if not self.confirm(f"Call {name} on WhatsApp about {why}? I'll tell them I'm your AI assistant."):
+            self.mouth.say("Okay, I won't call.")
+            return
+        self.in_call, self.ears.open = True, False
+        self.call_stop.clear()
+        source = None
+        try:
+            source = loopback.Loopback()
+            if source.error:
+                raise RuntimeError("I couldn't listen to the call sound: " + source.error)
+            threading.Thread(target=self._esc_ends_call, daemon=True).start()
+            self.note(f"On a call with {name}. Esc or click me to end it.", 600)
+            c = callmod.Call(source=source.q, speak=self.mouth.say, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
+                             think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=whatsapp.WhatsApp(self.confirm))
+            summary = c.run(name, purpose)
+        except Exception as e:  # noqa: BLE001
+            log.exception("call failed")
+            summary = f"The call didn't work: {str(e)[:120]}"
+        finally:
+            self.call_stop.set()
+            if source:
+                source.close()
+            self.in_call = False
+        self.mouth.stop()
+        self.note(summary[:200], 30)
+        self.mouth.say(summary)
+        log.info("call finished")
+
+    def _esc_ends_call(self):
+        while self.in_call:
+            if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                self.call_stop.set()
+                return
+            time.sleep(0.1)
 
     def _meanwhile(self, text, sure):
         """Said while a task runs: talk is answered at once, another task waits for its turn."""
@@ -433,6 +484,8 @@ class App:
             SETTINGS["x"], SETTINGS["y"] = self.root.winfo_x(), self.root.winfo_y()
             save_settings()
             self._place()
+        elif self.in_call:  # a click on the orb ends the call
+            self.call_stop.set()
         elif self.ears.open or self.ears.listen_now or self.agent.busy or self.mouth.speaking:  # awake: a click sends her to sleep
             self.heard("stop")
         else:
