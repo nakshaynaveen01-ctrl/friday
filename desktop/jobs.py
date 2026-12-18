@@ -3,15 +3,20 @@
 A job can use the web, apps and files, read mail, calendar and Drive, and add events, notes, reminders and Gmail drafts when the goal asks for it.
 An email, a message or a post still needs Pookie's own yes. It never pays, deletes, or types passwords."""
 import html
+import json
+import os
 import re
 import textwrap
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 from common import DATA, log
 
 DIR = DATA / "jobs"
+STATE = DIR / "state"  # one small file per job (plan, kept facts, progress), so an unfinished job survives a restart
+RESULTS = os.path.join(os.path.expanduser("~"), "Documents", "Friday Jobs")  # finished work: one page per job, named by task and date
 START = re.compile(r"\b((in the |do (it|that|this|them) (in )?(the )?)?background( (work|task|tasks|job|jobs))?|on your own|by yourself|as (my )?second me|like (a |my )?second me|while i('m| am)\b|take your time|when you('re| are) done)", re.I)
 _LEAD = r"^\W*((okay|ok|friday|now|so|hey|and|please|can you|alright|come( here| back)?)\W+)*"
 SHOW = re.compile(_LEAD + r"(show (it to )?me( now)?( (it|that|this|the (job|work|results?|page|screen|window)|your (work|screen)|what you.{0,40}|yourself))?"
@@ -20,6 +25,14 @@ HIDE = re.compile(_LEAD + r"(hide( it| that| yourself)?|put it away|(go )?back t
 ASK = re.compile(_LEAD + r"(how('s| is| are) (it|the jobs?|that|your work|the work) (going|coming( along)?)|what are you (doing|working on)"
                  r"|(are you|is it|is that|is the job) (done|ready|finished)( yet)?|any (progress|updates?)|how far are you)\W*$", re.I)
 DROP = re.compile(r"^\W*((okay|ok|hey|please|friday|can you|could you|just)\W+)*(stop|cancel|drop|forget|end) (the|that|this|your|all( the| your)?) ?(background )?(jobs?|work|research)(\W+(please|now|friday))*\W*$", re.I)  # a whole sentence, never words inside a longer one
+
+LIST = re.compile(_LEAD + r"(show|open|pull up|bring up|what are)( me)?( (all )?(of )?)?(my|the|your) (background )?(jobs|tasks)( panel| list)?( are (running|there))?\W*(please|now|friday)?\W*$", re.I)
+PAUSE = re.compile(_LEAD + r"pause( (the|that|this|my|your))?( (?P<name>[\w' -]{3,60}?))?( (?P<jw>(background )?(jobs?|tasks?|work|research)))?\W*(please|now|friday)?\W*$", re.I)  # needs a job word or a name: a bare "pause" is the music
+RESUME = re.compile(_LEAD + r"(resume|continue|unpause|carry on with)( (the|that|this|my|your))?( (?P<name>[\w' -]{3,60}?))?( (?P<jw>(background )?(jobs?|tasks?|work|research)))?\W*(please|now|friday)?\W*$", re.I)
+CANCEL_ONE = re.compile(_LEAD + r"(cancel|stop|drop|kill) (the |that |my |your )?(?P<name>[\w' -]{3,60}?) ?(job|task|research)\W*(please|now|friday)?\W*$", re.I)
+NAMED = re.compile(_LEAD + r"(show|open|pull up|bring up)( me)?( the)? (?P<name>[\w' -]{3,60}?)( job| task| results?| work| page| report)?\W*(please|now|friday)?\W*$", re.I)
+USE_CLAUDE = re.compile(r"\b(use|ask|get|have|let|with|through|via)\s+claude\b", re.I)  # the only way a job spends Claude: Pookie says so
+STOPWORDS = set("the a an my your that this job task work research on for about of and to in please show me".split())
 
 PROMPT = """You are Pookie's second self. Pookie handed you a goal and went to do something else. You work alone, in your own browser and behind the other windows, where nobody sees it.
 - Work the way they would: use their notes, their taste, their way of writing. Make the sensible choice yourself and write down that you made it. Don't come back with questions.
@@ -86,6 +99,40 @@ class Job:
         self.did, self.draft, self.place = [], None, "web"  # what was really done outside, an email waiting to be read, where the work is happening
         self.began, self.agent, self.question, self.answered, self.yes = time.time(), None, "", threading.Event(), False
         self.phone = False  # started by a text from her phone: the result is texted back
+        self.id = time.strftime("%Y%m%d-%H%M%S-") + str(int(time.time() * 1000) % 1000)
+        self.paused, self.step, self.tool_steps, self.resumed = False, 0, 0, False
+        self.claude = bool(USE_CLAUDE.search(goal))  # "use Claude for this": one Claude call writes the final work. Never on its own.
+        self.unfinished = []  # parts the job itself says are not done
+
+    def percent(self):
+        """About how far along: plan steps done out of the plan (when the plan is known), else a rough guess from the steps taken. 100 only when finished."""
+        if self.state == "done":
+            return 100
+        if self.plan and self.step:
+            return min(95, int(100 * (self.step - 1) / len(self.plan)))
+        return min(90, self.tool_steps * 3)
+
+    def label(self):
+        return {"done": "finished", "failed": "stuck", "stopped": "cancelled", "waiting": "needs your yes"}.get(self.state, "paused" if self.paused else "working")
+
+    def minutes(self):
+        return max(0, int((time.time() - self.began) // 60))
+
+    def save(self):
+        try:
+            STATE.mkdir(parents=True, exist_ok=True)
+            (STATE / f"{self.id}.json").write_text(json.dumps({
+                "id": self.id, "goal": self.goal, "name": self.name, "state": self.state, "plan": self.plan, "kept": self.kept, "did": self.did, "step": self.step,
+                "began": self.began, "phone": self.phone, "claude": self.claude, "paused": self.paused}), "utf-8")
+        except OSError:
+            log.info("couldn't save job state")
+
+    @classmethod
+    def load(cls, d):
+        j = cls(d["goal"])
+        j.id, j.name, j.plan, j.kept, j.did, j.step = d["id"], d.get("name") or j.name, d.get("plan", []), d.get("kept", []), d.get("did", []), d.get("step", 0)
+        j.began, j.phone, j.claude, j.resumed = d.get("began", time.time()), d.get("phone", False), d.get("claude", j.claude), True
+        return j
 
 
 class Jobs:
@@ -98,15 +145,16 @@ class Jobs:
     def running(self):
         return [j for j in self.all if j.state in ("working", "waiting")]
 
-    def start(self, goal):
-        """None when it started, or the reason it didn't."""
+    def start(self, goal, job=None):
+        """None when it started, or the reason it didn't. job: an unfinished one brought back after a restart."""
         if len(self.running()) >= self.MOST:
             return "I'm already on three things. Let one finish, or tell me to drop a job."
         for old in self.all[:-4]:  # finished long ago: give the memory of its window back
             if old.state not in ("working", "waiting") and old is not self.shown and old.agent:
                 old.agent.web.close()
-        job = Job(goal)
+        job = job or Job(goal)
         self.all = self.all[-8:] + [job]
+        job.save()
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
         return None
 
@@ -114,6 +162,8 @@ class Jobs:
         try:
             job.agent = self.make_agent(job, self)
             job.result = job.agent.work_alone()
+            if job.state != "stopped" and job.claude:
+                job.result = self._claude_writes(job)
             if job.state != "stopped":
                 job.state = "done"
         except Exception as e:
@@ -124,18 +174,91 @@ class Jobs:
             if job.agent:
                 job.agent.apps.finish()
         log.info("job %s after %d s, %d facts kept", job.state, time.time() - job.began, len(job.kept))
+        job.save()
         if job.state == "stopped":
             if job.agent:
                 job.agent.web.close()
             return
         try:
-            DIR.mkdir(exist_ok=True)
-            file = DIR / (time.strftime("%Y-%m-%d %H%M ") + re.sub(r"[^\w]+", "-", job.name)[:40].strip("-") + ".html")
+            os.makedirs(RESULTS, exist_ok=True)
+            file = Path(RESULTS) / (time.strftime("%Y-%m-%d %H%M ") + re.sub(r"[^\w]+", "-", job.name)[:40].strip("-") + ".html")
             file.write_text(page(job.name[:1].upper() + job.name[1:], job.result), "utf-8")
             job.file = file
         except OSError:
             log.exception("couldn't save the job")
         self.app.job_done(job)
+
+    @staticmethod
+    def _claude_writes(job):
+        """Only for a job where Pookie said "use Claude": one call that writes the finished work from the facts kept. Any trouble: the free model's own work stands."""
+        try:
+            import claude
+            say, copy = claude.ask("Write the finished work for this goal, in plain markdown, first line the answer in one sentence, every fact with its web address. Use only these kept facts; "
+                                   f"never invent one.\n\nGOAL: {job.goal}\n\nKEPT FACTS:\n" + "\n".join(job.kept)[-6000:] + f"\n\nDRAFT BY THE FREE MODEL:\n{job.result[:4000]}", "You write for Pookie.", (), False)
+            return (copy or say or job.result).strip() or job.result
+        except Exception as e:
+            log.info("job: Claude wasn't used (%s)", type(e).__name__)
+            return job.result
+
+    # ---- pause, resume, cancel one, find by name ----
+    def find(self, name):
+        """The job whose name shares the most words with what was said, or None."""
+        want = {w for w in re.findall(r"[a-z0-9]+", (name or "").lower()) if w not in STOPWORDS}
+        if not want:
+            return None
+        best = max(self.all, key=lambda j: len(want & set(re.findall(r"[a-z0-9]+", j.name.lower()))), default=None)
+        return best if best and want & set(re.findall(r"[a-z0-9]+", best.name.lower())) else None
+
+    def pause(self, job):
+        job.paused = True
+        job.save()
+
+    def unpause(self, job):
+        job.paused = False
+        job.save()
+
+    def cancel(self, job):
+        job.state = "stopped"
+        job.paused = False
+        if job.agent:
+            job.agent.stop()
+        job.answered.set()
+        job.save()
+
+    def finished_files(self):
+        """Result pages already saved, newest first (they outlive a restart)."""
+        try:
+            return sorted(Path(RESULTS).glob("*.html"), key=lambda f: f.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+
+    def find_file(self, name):
+        want = {w for w in re.findall(r"[a-z0-9]+", (name or "").lower()) if w not in STOPWORDS}
+        best = max(self.finished_files(), key=lambda f: len(want & set(re.findall(r"[a-z0-9]+", f.stem.lower()))), default=None)
+        return best if want and best and want & set(re.findall(r"[a-z0-9]+", best.stem.lower())) else None
+
+    def unfinished(self):
+        """Jobs saved as still working when the orb last closed (not paused by hand, not too old)."""
+        out = []
+        try:
+            for f in STATE.glob("*.json"):
+                if time.time() - f.stat().st_mtime > 3 * 86400:
+                    f.unlink(missing_ok=True)
+                    continue
+                d = json.loads(f.read_text("utf-8"))
+                if d.get("state") in ("working", "waiting") and d.get("id") not in {j.id for j in self.all}:
+                    out.append(Job.load(d))
+        except (OSError, ValueError, KeyError):
+            log.info("job state files unreadable")
+        return out
+
+    def resume_unfinished(self):
+        """After a restart: start each unfinished job again from its plan and kept facts. Returns the names picked back up."""
+        names = []
+        for job in self.unfinished()[: self.MOST]:
+            if self.start(job.goal, job) is None:
+                names.append(job.name)
+        return names
 
     def ask(self, job, question):
         """Something needs Pookie's yes. If they're away, the job waits until they come and look."""
@@ -163,7 +286,7 @@ class Jobs:
 
     def said(self, text):
         """If this is about the jobs, deal with it and return what to say; otherwise None."""
-        if not self.all:
+        if not self.all and not (LIST.match(text) or NAMED.match(text) and self.find_file(NAMED.match(text).group("name"))):
             return None
         if self.shown and HIDE.match(text):
             self.shown.agent.web.hide()
@@ -173,9 +296,36 @@ class Jobs:
         if self.running() and DROP.search(text):
             self.drop()
             return "Dropped it."
+        if LIST.match(text):
+            return self.app.open_jobs()
+        def pick(m, wanted):
+            """The job named in the sentence; with only "the job" said, the newest one that fits."""
+            name = m.group("name") or ""
+            if re.sub(r"[^a-z0-9 ]", "", name.lower()).split() and not {w for w in re.findall(r"[a-z0-9]+", name.lower()) if w not in STOPWORDS}:
+                name = ""
+            return self.find(name) if name else next((j for j in reversed(self.all) if wanted(j)), None)
+
+        if (m := PAUSE.match(text)) and (m.group("name") or m.group("jw")) and (job := pick(m, lambda j: j.state in ("working", "waiting") and not j.paused)) \
+                and job.state in ("working", "waiting") and not job.paused:
+            self.pause(job)
+            return f"Paused {job.name[:50]}. Say resume when you want it back."
+        if (m := RESUME.match(text)) and (m.group("name") or m.group("jw")) and (job := pick(m, lambda j: j.paused)) and job.paused:
+            self.unpause(job)
+            return f"Back on {job.name[:50]}."
+        if (m := CANCEL_ONE.match(text)) and (job := self.find(m.group("name"))) and job.state in ("working", "waiting"):
+            self.cancel(job)
+            return f"Cancelled {job.name[:50]}."
         job = next((j for j in reversed(self.all) if j.state == "waiting"), None) or next((j for j in reversed(self.all) if j.state != "stopped"), None)
         if job and SHOW.match(text):
             return self.show(job)
+        if (m := NAMED.match(text)) and not SHOW.match(text) and not LIST.match(text):  # "show me [job name]": only when a job or a saved result really has that name
+            named = self.find(m.group("name"))
+            if named:
+                return self.show(named)
+            f = self.find_file(m.group("name"))
+            if f:
+                webbrowser.open(f.as_uri())
+                return f"Here's {f.stem[16:].replace('-', ' ')[:60]}."
         if job and ASK.match(text):
             return self.status(job)
         return None
@@ -188,7 +338,9 @@ class Jobs:
         if job.state == "waiting":
             self.app.job_asks(job)
             return ""
-        return f"Still on it, {job.now}." + (f" {len(job.kept)} useful things so far." if len(job.kept) > 1 else "")
+        if job.paused:
+            return "That one is paused. Say resume."
+        return f"About {job.percent()} percent, {job.now}." + (f" {len(job.kept)} useful things so far." if len(job.kept) > 1 else "")
 
     @staticmethod
     def summary(job):

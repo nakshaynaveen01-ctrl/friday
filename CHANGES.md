@@ -116,3 +116,21 @@ case is still reported to the model as before.
 **Mic power saving (guidance, nothing changed):** Windows may switch a USB mic off to save power. To stop that: Device Manager, "Universal Serial Bus controllers", each "USB Root Hub", Properties, Power Management, untick "Allow the computer to turn off this device". Also Settings, System, Power, USB settings, "USB selective suspend" Disabled. I did not change these.
 
 **Known limit:** the "yes" to "is that you?" is too short to voice-check, so someone else nearby could say it.
+
+## Phase 5: better background jobs (19 Dec 2026)
+
+**What changed**
+1. **Jobs panel + orb badge.** Say "show my jobs", right-click the orb, "Show my jobs", or click the small gold number that appears on the orb while jobs run. Each job: name, status (working / paused / needs your yes / finished / stuck / cancelled), progress bar with %, time running, and Pause / Resume / Cancel / Show buttons.
+2. **Progress %.** Jobs now report which plan step they are on; progress is steps done out of the plan (capped at 95% until finished). If a job never reports a step, it falls back to a rough guess from the steps taken, so treat it as "about".
+3. **Voice control:** "pause the dashcam job", "resume the dashcam job", "cancel the wristband job", "show me the dashcam job". A bare "pause" or "continue" is NOT taken for a job (it stays the music). "How is it going" now says the percent.
+4. **Finishing:** Windows notification, plus a spoken "Pookie, X is done" that waits until you're not mid-sentence, on a call, or answering a question. If parts weren't finished she says how many.
+5. **Results folder:** `Documents\Friday Jobs`, one page per job named by date and task. "Show me [job]" opens it, also after a restart.
+6. **Jobs survive a restart.** Plan, kept facts and progress are saved after every step in `memory/desktop/jobs/state`. When the orb starts she resumes unfinished jobs by herself after 30 s, from the saved plan, and says which. Saved states older than 3 days are dropped.
+7. **Self-check:** before a job reports done, it re-reads the goal part by part, does what is missing, or finishes with a "## Not finished" list.
+8. **Claude only when you say so:** a job uses Claude (one call to write the final work from the kept facts) only if the goal says "use Claude". Everything else runs on the free models. If Claude can't be reached, the free draft stands.
+
+**Tests:** 5 new automated tests (progress, pause/resume/cancel and names, save + resume + results folder, Claude opt-in, notification safety, pause really blocks a job). All pass; the panel and badge also opened and closed without errors on a hidden window.
+
+**Not tested:** a real Windows notification (I didn't pop one on your screen), what the panel looks like, a real restart with a real job in flight, real model behaviour of "on_step" and the self-check.
+
+**Limits:** the job that resumes starts a fresh model conversation with the saved plan and facts; pages it had open are not reopened. A job paused by hand is not auto-resumed after a restart.

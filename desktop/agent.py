@@ -200,7 +200,8 @@ class Offline(Exception):
 
 JOB_WEB = ("search_web", "open_url", "see", "look", "click", "type_text", "press_keys", "scroll")
 JOB_TOOLS = [t for t in TOOLS if t["function"]["name"] in JOB_WEB] + [
-    _tool("plan", "Write down your 3 to 6 steps, or a better plan when things change.", ["steps"], steps={"type": "array", "items": {"type": "string"}}),
+    _tool("plan", "Write down your 3 to 6 steps, or a better plan when things change. Call it again each time you start the next step, with on_step set to that step's number (1 is the first).", ["steps"],
+          steps={"type": "array", "items": {"type": "string"}}, on_step="integer"),
     _tool("keep", "Save a finding for the final work: one fact, with the web address it came from.", ["fact"], fact="string", source="string"),
     _tool("accounts", "Read Pookie's mail, calendar, Drive, Docs or saved notes. Reading only. Say exactly what to look for.", ["look_for"], look_for="string"),
     _tool("files", "Pookie's own files. find by words, read what's in one (long ones in parts), or save a new txt or csv file in Documents/Friday. Nothing is ever changed or deleted.",
@@ -249,7 +250,8 @@ class Agent:
         job, self.on_web, self.busy = self.job, True, True
         self.web.said = "goal: " + job.goal.lower()  # so a goal that starts with "yes" never counts as a yes to sending
         head = JOB_PROMPT + time.strftime("\nNow: %A %d %B %Y, %H:%M.") + "\n\nAbout Pookie:\n" + PERSONA[:1500] + knows.about(job.goal, full=True) + self.memory.hints(job.goal)
-        msgs, end, bad, pushed = [{"role": "system", "content": head}, {"role": "user", "content": "GOAL: " + job.goal}], time.time() + 25 * 60, 0, 0
+        goal_msg = "GOAL: " + job.goal + ("\n(The laptop was restarted while you worked. Your plan and kept facts below are saved: carry on from there, don't start over.)" if job.resumed else "")
+        msgs, end, bad, pushed, checked = [{"role": "system", "content": head}, {"role": "user", "content": goal_msg}], time.time() + 25 * 60, 0, 0, False
         searched, opened, read = 0, 0, []
         for step in range(70):
             self._check()
@@ -272,6 +274,12 @@ class Agent:
                     pushed += 1
                     msgs += [{"role": "assistant", "content": text or "(nothing)"}, {"role": "user", "content": more}]
                     continue
+                if not checked and not late and not job.state == "stopped":  # self-check, once: every part of the goal there? anything missing is done or listed
+                    checked = True
+                    msgs += [{"role": "assistant", "content": text}, {"role": "user", "content": "Check before you finish: read the goal again, part by part. If a part is missing and you can still do it, do it with your tools now. "
+                                                                                                  "Otherwise give the finished work again with a last section '## Not finished' listing each missing part and why (write 'Nothing' if all done)."}]
+                    continue
+                job.unfinished = [x.strip("-* ") for x in re.split(r"\n", text.split("## Not finished")[-1])[1:] if x.strip("-* ") and not re.match(r"nothing\b", x.strip("-* "), re.I)] if "## Not finished" in text else []
                 return text + self._proof(text, read) + ("\n\n## What I really did\n" + "\n".join("- " + d for d in job.did) if job.did else "")
             msgs.append(msg)
             for m in [m for m in msgs[:-1] if m["role"] == "tool" and len(m["content"]) > 700][:-1]:  # only the last page stays in full; what mattered was kept
@@ -283,12 +291,19 @@ class Agent:
                     args = json.loads(c["function"].get("arguments") or "{}")
                 except ValueError:
                     args = {}
+                job.tool_steps += 1
                 if name == "plan":
                     job.plan = [str(x)[:120] for x in args.get("steps") or []][:8]
+                    try:
+                        job.step = max(1, min(int(args.get("on_step") or job.step or 1), len(job.plan) or 1))
+                    except (TypeError, ValueError):
+                        job.step = job.step or 1
+                    job.save()
                     result = "Good. Go."
                 elif name == "keep":
                     source = str(args.get("source") or "")[:200]
                     job.kept.append("- " + " ".join(str(args.get("fact", "")).split())[:400] + (f" ({source})" if source else ""))
+                    job.save()
                     result = f"Kept ({len(job.kept)})."
                 elif name == "accounts":
                     job.now = "reading your accounts"
@@ -599,6 +614,10 @@ class Agent:
         self.stop_flag = True
 
     def _check(self):
+        while self.job and self.job.paused and not self.stop_flag and self.job.state != "stopped":  # paused by hand: wait here until "resume" or "cancel"
+            time.sleep(0.3)
+        if self.job and self.job.state == "stopped":
+            raise Stopped
         if not self.stop_flag and not self.job and ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
             from stoprules import log_stop
             log_stop("esc", "", what="the Esc key was down")

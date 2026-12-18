@@ -709,6 +709,136 @@ def test_phase4_names_found_without_a_verb():
     print("names ok")
 
 
+def _fake_app():
+    said = []
+    return types.SimpleNamespace(said=said, open_jobs=lambda: "Here are your jobs.", job_done=lambda j: said.append(("done", j.name)), job_asks=lambda j: None)
+
+
+def test_phase5_progress_pause_cancel_and_names():
+    import tempfile, pathlib, jobs
+    d = pathlib.Path(tempfile.mkdtemp())
+    jobs.STATE, jobs.DIR, jobs.RESULTS = d / "state", d, str(d / "Friday Jobs")
+    app = _fake_app()
+    J = jobs.Jobs(app, lambda job, jj: None)
+    a, b = jobs.Job("research dashcam suppliers in India in the background"), jobs.Job("compare wristband prices")
+    J.all = [a, b]
+    assert a.percent() == 0 and a.label() == "working"
+    a.plan, a.step = ["find", "check", "compare", "write"], 3
+    assert a.percent() == 50
+    b.tool_steps = 10
+    assert b.percent() == 30
+    assert J.said("pause the dashcam research").startswith("Paused") and a.paused and a.label() == "paused" and not b.paused
+    assert J.said("pause") is None  # a bare pause is the music
+    assert J.said("resume the dashcam job").startswith("Back on") and not a.paused
+    J.pause(b)
+    assert J.said("continue the job").startswith("Back on") and not b.paused  # newest paused one
+    assert J.said("continue") is None
+    assert J.said("cancel the wristband job") == "Cancelled compare wristband prices." and b.state == "stopped" and b.label() == "cancelled"
+    assert J.said("show my jobs") == "Here are your jobs."
+    assert "percent" in J.said("how is it going") and "paused" not in J.said("how is it going")
+    a.state = "done"
+    assert a.percent() == 100
+    print("jobs progress/pause/cancel ok")
+
+
+def test_phase5_save_resume_and_results_folder():
+    import time, tempfile, pathlib, jobs, json
+    d = pathlib.Path(tempfile.mkdtemp())
+    jobs.STATE, jobs.DIR, jobs.RESULTS = d / "state", d, str(d / "Friday Jobs")
+    started = []
+    class Fake:
+        def work_alone(self):
+            started.append(1)
+            return "Answer line.\n\n- fact [x](https://a.example)"
+        def stop(self): pass
+        apps = types.SimpleNamespace(finish=lambda: None)
+        web = types.SimpleNamespace(close=lambda: None)
+    app = _fake_app()
+    J = jobs.Jobs(app, lambda job, jj: Fake())
+    j = jobs.Job("research dashcam suppliers")
+    j.plan, j.step, j.kept = ["a", "b", "c"], 2, ["- fact one (https://s.example)"]
+    j.save()
+    assert json.loads((d / "state" / f"{j.id}.json").read_text("utf-8"))["kept"] == j.kept
+    # a new orb: the saved job is brought back with its plan and facts
+    J2 = jobs.Jobs(app, lambda job, jj: Fake())
+    names = J2.resume_unfinished()
+    assert names == [j.name], names
+    for _ in range(100):
+        if app.said:
+            break
+        time.sleep(0.05)
+    back = J2.all[0]
+    assert back.resumed and back.plan == j.plan and back.kept == j.kept and back.step == 2
+    assert app.said == [("done", j.name)]
+    files = list(pathlib.Path(jobs.RESULTS).glob("*.html"))
+    assert len(files) == 1 and "dashcam" in files[0].name, files  # results go to the Friday Jobs folder
+    # a finished job is not resumed again
+    assert jobs.Jobs(app, lambda job, jj: Fake()).resume_unfinished() == []
+    # "show me [job]" finds a saved page by name even after a restart
+    opened = []
+    jobs.webbrowser.open = lambda u: opened.append(u)
+    J3 = jobs.Jobs(app, lambda job, jj: Fake())
+    assert J3.said("show me the dashcam suppliers job") is not None and opened, opened
+    assert J3.said("show me the weather") is None
+    print("jobs save/resume/folder ok")
+
+
+def test_phase5_claude_only_when_asked():
+    import jobs
+    assert not jobs.Job("research dashcams").claude
+    assert not jobs.Job("think hard about my pricing, a long deep job").claude
+    assert jobs.Job("work out my pricing and use Claude for this").claude
+    calls = []
+    import claude
+    old = claude.ask
+    claude.ask = lambda *a, **k: calls.append(1) or ("Better.", "")
+    try:
+        j = jobs.Job("pricing, use Claude for this"); j.result, j.kept = "free draft", ["- f"]
+        assert jobs.Jobs._claude_writes(j) == "Better." and calls
+        claude.ask = lambda *a, **k: (_ for _ in ()).throw(claude.CantAsk("limit"))
+        assert jobs.Jobs._claude_writes(j) == "free draft"  # trouble: the free work stands
+    finally:
+        claude.ask = old
+    print("claude opt-in ok")
+
+
+def test_phase5_toast_never_runs_spoken_words_as_code():
+    import jobspanel, subprocess
+    seen = {}
+    old = subprocess.Popen
+    subprocess.Popen = lambda cmd, env=None, **k: seen.update(cmd=cmd, env=env)
+    try:
+        jobspanel.toast("Friday", "x'; Remove-Item C:\\ -Recurse #")
+    finally:
+        subprocess.Popen = old
+    assert "Remove-Item" not in " ".join(seen["cmd"]) and "Remove-Item" in seen["env"]["FRIDAY_B"]
+    print("toast safe ok")
+
+
+def test_phase5_pause_blocks_the_job_and_cancel_frees_it():
+    import threading, time, jobs, agent
+    job = jobs.Job("x")
+    a = object.__new__(agent.Agent)
+    a.job, a.stop_flag = job, False
+    job.paused = True
+    done = []
+    def run():
+        try:
+            a._check(); done.append("ran")
+        except agent.Stopped:
+            done.append("stopped")
+    t = threading.Thread(target=run); t.start()
+    time.sleep(0.8)
+    assert not done  # held while paused
+    job.paused = False
+    t.join(2)
+    assert done == ["ran"]
+    job.paused, job.state = True, "stopped"
+    t = threading.Thread(target=run); t.start(); t.join(2)
+    assert done[-1] == "stopped"  # cancelling a paused job frees it
+    print("pause blocks ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

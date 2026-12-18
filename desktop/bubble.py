@@ -53,6 +53,7 @@ from blob import BANDS, COLORS, SIZE, Blob  # noqa: E402
 from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
 from livebar import LiveBar  # noqa: E402
+import jobspanel  # noqa: E402
 from stoprules import log_stop, needs_restart  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
@@ -104,12 +105,14 @@ class App:
         self.mouth = Mouth(self._spoken, GREETINGS + FILLERS)
         self.agent, self.ears = Agent(self), Ears(self)
         self.jobs, self.later = Jobs(self, self._worker), []
+        self.panel, self.badge = jobspanel.Panel(self.root, self.jobs, lambda j: self.heard(f"show me {j.name}") if j.state != "waiting" else self.jobs.show(j)), jobspanel.Badge(self.root, lambda: self.panel.open())
         self.todo, self.turn = [], threading.Lock()  # tasks waiting for their turn
         self.mouth.hold = lambda: self.ears.talking
         self.ears.start()
         threading.Thread(target=hands.load_apps, daemon=True).start()
         threading.Thread(target=self._reminders, daemon=True).start()
         threading.Thread(target=self._phone, daemon=True).start()
+        threading.Timer(30, self._resume_jobs).start()
         threading.Thread(target=self._watch_calls, daemon=True).start()
         threading.Thread(target=self._harvest_contacts, daemon=True).start()
         threading.Thread(target=self._watchdog, daemon=True).start()
@@ -569,9 +572,40 @@ class App:
         else:
             self.note(text, secs)
 
+    def open_jobs(self):
+        self.ui.put(self.panel.open)
+        n = len(self.jobs.running())
+        return f"Here are your jobs. {n} running." if n else "Here are your jobs."
+
+    def _resume_jobs(self):
+        """After a restart: unfinished jobs carry on from their saved plan, and she says which."""
+        try:
+            names = self.jobs.resume_unfinished()
+        except Exception:
+            log.exception("resuming jobs failed")
+            return
+        if names:
+            log.info("resumed %d unfinished job(s)", len(names))
+            say = "I picked " + (f"{len(names)} unfinished jobs" if len(names) > 1 else "an unfinished job") + " back up after the restart: " + "; ".join(n[:40] for n in names) + "."
+            self._notice(say, 12)
+            self._when_free(lambda: self.mouth.say(say))
+
+    def _when_free(self, speak, limit=600):
+        """Say something later, when Pookie isn't mid-sentence, on a call, or in the middle of a question."""
+        def run():
+            end = time.time() + limit
+            while time.time() < end and (self.in_call or self.pending or self.agent.busy or self.mouth.speaking or self.full or time.time() - self.ears.voice_at < 1.5 and self.ears.open):
+                time.sleep(0.5)
+            speak()
+        threading.Thread(target=run, daemon=True).start()
+
     def job_done(self, job):
         self.agent.history = (self.agent.history + [{"role": "assistant", "content": f"(Background job finished: {job.name})\n{job.result[:2500]}"}])[-12:]
         self._notice("Finished. Say “show me”." if job.state == "done" else "Got stuck on that job. Say “show me”.")
+        ok = job.state == "done"
+        jobspanel.toast("Friday: job finished" if ok else "Friday: job got stuck", job.name[:80] + (f" ({len(job.unfinished)} part(s) not finished)" if ok and job.unfinished else ""))
+        extra = f" {len(job.unfinished)} part{'s' if len(job.unfinished) > 1 else ''} not finished, it's in the page." if ok and job.unfinished else ""
+        self._when_free(lambda: self.mouth.say((f"Pookie, {job.name[:50]} is done." if ok else f"Pookie, {job.name[:50]} got stuck.") + extra))
         if job.phone:
             self._say_phone((("Done, Pookie.\n" if job.state == "done" else "Got stuck, Pookie.\n") + job.result)[:1400])
 
@@ -724,6 +758,7 @@ class App:
         if voice_id.active():
             m.add_command(label="Forget my voice", command=voice_id.forget)
         m.add_command(label="Forget what you learned", command=self.agent.memory.forget)
+        m.add_command(label="Show my jobs", command=lambda: self.ui.put(self.panel.open))
         if self.jobs.all:
             m.add_command(label="Show me your work", command=lambda: self.heard("show me"))
         if self.jobs.running():
@@ -760,6 +795,7 @@ class App:
         self.last = now
         self.captions.draw(tuple(int(120 + c * 0.53) for c in COLORS[s]))
         self.bar.tick(s, self.doing, self.root.winfo_x(), self.root.winfo_y(), SIZE)
+        self.badge.tick(len(self.jobs.running()), self.root.winfo_x(), self.root.winfo_y(), SIZE)
         self.tick_n += 1
         if self.tick_n % 12 == 0:
             hands.note_foreground()
