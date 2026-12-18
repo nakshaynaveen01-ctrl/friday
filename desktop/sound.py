@@ -76,3 +76,33 @@ def heard(secs=0.6):
             time.sleep(0.03)
     except Exception:
         return None
+
+
+class _Volume(IUnknown):  # ISimpleAudioVolume
+    _iid_ = GUID("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
+    _methods_ = [COMMETHOD([], HRESULT, "SetMasterVolume", (["in"], c_float, "v"), (["in"], c_void_p, "ctx")),
+                 COMMETHOD([], HRESULT, "GetMasterVolume", (["out"], POINTER(c_float), "v")),
+                 COMMETHOD([], HRESULT, "SetMute", (["in"], c_int, "m"), (["in"], c_void_p, "ctx")),
+                 COMMETHOD([], HRESULT, "GetMute", (["out"], POINTER(c_int), "m"))]
+
+
+def restore_own_volume():
+    """Friday's own sound, back to full. Windows turns an app down (even to 0) while a call is on the speakers ("reduce other sounds"), and can leave it there.
+    Only Friday's own python sessions are touched, never another app's. Returns how many were turned up."""
+    fixed = 0
+    try:
+        hands._com()
+        dev = CoCreateInstance(GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices, CLSCTX_ALL).GetDefaultAudioEndpoint(0, 1)
+        found = dev.Activate(ctypes.byref(_Manager._iid_), CLSCTX_ALL, None).QueryInterface(_Manager).GetSessionEnumerator()
+        for i in range(found.GetCount()):
+            s = found.GetSession(i)
+            pid = s.QueryInterface(_Session).GetProcessId()
+            if pid and _exe(pid).startswith("python"):
+                v = s.QueryInterface(_Volume)
+                if v.GetMute() or v.GetMasterVolume() < 0.99:
+                    v.SetMute(0, None)
+                    v.SetMasterVolume(1.0, None)
+                    fixed += 1
+    except Exception:
+        return 0
+    return fixed

@@ -271,6 +271,12 @@ class App:
             if source:
                 source.close()
             self.in_call = False
+            try:
+                import sound
+                time.sleep(1.5)
+                sound.restore_own_volume()  # Windows turns other sounds down during a call and may not give them back
+            except Exception:  # noqa: BLE001
+                pass
         self.mouth.stop()
         self.note(summary[:200], 30)
         self.mouth.say(summary)
@@ -283,9 +289,14 @@ class App:
         import sound
         import whatsapp
         self.wa = whatsapp.WhatsApp(self.confirm)
-        beats, began, told = [], 0.0, False
+        beats, began, told, tick = [], 0.0, False, 0
         while True:
             time.sleep(0.8)
+            tick += 1
+            if tick % 25 == 1 and not self.in_call:  # every ~20 s, and at start: Windows can leave Friday's own volume at 0 after a call
+                n = sound.restore_own_volume()
+                if n:
+                    log.info("Friday's own volume had been turned down by Windows; back to full")
             if not SETTINGS.get("answer_calls") or self.in_call or self.pending or self.full:
                 beats, began, told = [], 0.0, False
                 continue
