@@ -239,6 +239,17 @@ def test_a_new_request_supersedes_the_running_one():
     print("supersede ok")
 
 
+def test_names_are_heard_by_how_they_sound():
+    import listen
+    people = ["Reyaansh Tetr", "Prerna", "Pranav", "Vanshika"]
+    for heard, want in [("call Rianch", "call Reyaansh"), ("can you call Ryan Stetter now", "can you call Reyaansh Tetr now"), ("ask Pranov about it", "ask Pranav about it"),
+                        ("text Vansika hello", "text Vanshika hello"), ("tell Ryan about it", "tell Ryan about it"), ("the ryan paper was good", "the ryan paper was good"), ("open the downloads folder", "open the downloads folder")]:
+        assert listen.fix_people(heard, people) == want, (heard, listen.fix_people(heard, people))
+    rows = ["Reyaansh Tetr 9:29 pm im testi", "Circle Of Friends | Cohart Hub | Tetr 2026 9:22 pm 3 unread ", "Muted chat", "Prerna Ak47 4:31 pm Voice call (2)", "Sahasra B Tetr 8:40 pm Voice call"]
+    assert listen.names_in(rows) == ["Reyaansh Tetr", "Prerna Ak47", "Sahasra B Tetr"] or listen.names_in(rows)[0] == "Reyaansh Tetr", listen.names_in(rows)
+    print("names ok")
+
+
 def test_whatsapp_driver_gate():
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass

@@ -100,6 +100,7 @@ class App:
         threading.Thread(target=self._reminders, daemon=True).start()
         threading.Thread(target=self._phone, daemon=True).start()
         threading.Thread(target=self._watch_calls, daemon=True).start()
+        threading.Thread(target=self._harvest_contacts, daemon=True).start()
         self._tick()
 
     # ---- called from other threads ----
@@ -312,6 +313,23 @@ class App:
             elif not who and not told and time.time() - began > 6:
                 told = True
                 log.info("ringing, but no Accept button found; WhatsApp shows: %s", self.wa.labels())
+
+    def _harvest_contacts(self):
+        """Names from her own WhatsApp chat list (what is on screen), kept on this PC, so "Rianch" can be heard as Reyaansh. Reads only; every 15 minutes."""
+        import listen
+        time.sleep(30)
+        while True:
+            try:
+                rows = []
+                for hwnd, _t, exe in hands.windows():
+                    if exe.startswith("whatsapp") and not ctypes.windll.user32.IsIconic(hwnd):
+                        rows += [e["name"] for e in hands._scan(hwnd) if e["kind"] == "dataitem"]
+                n = listen.remember_contacts(listen.names_in(rows))
+                if n:
+                    log.info("learned %d names from the chat list", n)
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(900)
 
     def _esc_ends_call(self):
         while self.in_call:

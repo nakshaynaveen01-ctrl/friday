@@ -43,6 +43,106 @@ def _names():
     return sorted(dict.fromkeys(every), key=lambda n: -len(n))
 
 
+# ---- names by how they sound: "Rianch", "Ryan Stetter" and "Rev Aansh Tetr" are all Reyaansh Tetr ----
+CONTACTS = ROOT / "memory" / "desktop" / "contacts.json"  # names seen in her own WhatsApp chat list; stays on this PC
+BEFORE_NAME = re.compile(r"\b(call|phone|ring|dial|message|text|tell|ask|email|e-mail|ping|whatsapp|remind|meet|with|to|from|for|about|and|hi|hey|hello)\W*$", re.I)
+_CHANGES = (("sch", "s"), ("tch", "s"), ("ph", "f"), ("ck", "k"), ("kh", "k"), ("gh", "g"), ("sh", "s"), ("ch", "s"), ("ts", "s"), ("th", "t"), ("dh", "d"), ("bh", "b"),
+            ("ee", "i"), ("oo", "u"), ("aa", "a"))
+_LIKE = str.maketrans({"w": "v", "z": "s", "q": "k", "x": "k", "c": "k", "y": "i"})
+
+
+def skeleton(word):
+    """The consonants of a name, with spellings that sound the same made the same: reyaansh, rianch -> rns."""
+    w = re.sub(r"[^a-z]", "", word.lower())
+    for a, b in _CHANGES:
+        w = w.replace(a, b)
+    w = w.translate(_LIKE)
+    if not w:
+        return ""
+    out = w[0] + re.sub(r"[aeiou]", "", w[1:])
+    return re.sub(r"(.)\1+", r"\1", out)
+
+
+def _edits(a, b):
+    prev = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        cur = [i]
+        for j, y in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[-1] + 1, prev[j - 1] + (x != y)))
+        prev = cur
+    return prev[-1]
+
+
+def _same_sound(a, b):
+    if not a or not b or a == b:
+        return a == b and len(a) >= 3
+    return len(a) >= 5 and len(b) >= 5 and _edits(a, b) <= 1
+
+
+def contacts():
+    try:
+        import json
+        return [n for n in json.loads(CONTACTS.read_text("utf-8")) if isinstance(n, str)]
+    except (OSError, ValueError):
+        return []
+
+
+def remember_contacts(found):
+    """Add names seen in the chat list (kept locally, newest last, at most 300)."""
+    import json
+    have = contacts()
+    new = [n for n in found if n and n not in have]
+    if new:
+        CONTACTS.parent.mkdir(parents=True, exist_ok=True)
+        CONTACTS.write_text(json.dumps((have + new)[-300:]), "utf-8")
+    return len(new)
+
+
+def names_in(rows):
+    """Person names from WhatsApp chat-list rows like "Reyaansh Tetr 9:29 pm hello": what comes before the time. Groups and system text are skipped."""
+    out = []
+    for r in rows:
+        m = re.match(r"^(.{2,40}?)\s+(?:\d{1,2}:\d{2}\s?(?:am|pm)|yesterday|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}/\d{1,2}/\d{2,4})\b", r.strip(), re.I)
+        n = (m.group(1) if m else "").strip()
+        if n and "|" not in n and not re.search(r"unread|muted|group|status|channel|community|meta ai|you$|\d{4}", n, re.I) and 1 <= len(n.split()) <= 3 and re.fullmatch(r"[A-Za-z][A-Za-z .'-]+", n):
+            out.append(n)
+    return out
+
+
+def fix_people(text, people=None):
+    """After "call", "tell", "message"...: a word that sounds like one of her people's names becomes that name ("call Rianch" -> "call Reyaansh")."""
+    people = people if people is not None else contacts() + [n for n in _names() if n[:1].isupper() and " " not in n and n not in KNOWN]
+    first = {}
+    for full in people:
+        f = full.split()[0]
+        first.setdefault(skeleton(f), (f, full))
+    fulls = {skeleton(full.replace(" ", "")): full for full in people if " " in full}
+    if not first:
+        return text
+    exact = {n.lower() for p in people for n in p.split()}
+    words = text.split()
+    i = 0
+    while i < len(words):
+        if not BEFORE_NAME.search(" ".join(words[max(i - 3, 0):i])):
+            i += 1
+            continue
+        done = False
+        for size in (3, 2, 1):
+            part = words[i:i + size]
+            bare = "".join(re.sub(r"[^A-Za-z]", "", w) for w in part)
+            if len(part) < size or len(bare) < 4 or bare.lower() in PLAIN or (size == 1 and bare.lower() in exact):
+                continue
+            tail = re.search(r"([.,?!;:]*)$", part[-1])[1]
+            sk = skeleton(bare)
+            hit = next((full for k, full in fulls.items() if size > 1 and _same_sound(sk, k)), None) or next((f for k, (f, _) in first.items() if size == 1 and _same_sound(sk, k)), None)
+            if hit and hit.lower() != bare.lower():
+                words[i:i + size] = [hit + tail]
+                done = True
+                break
+        i += 1
+    return " ".join(words)
+
+
 def fix_names(text, names=None):
     """"Zenit Club" -> "Zenith Club", "dash cam" -> "dashcam", "Anabell" -> "Anabel": only near misses of names Pookie really uses."""
     for wrong, right in ALIASES + _heard_as():
@@ -135,7 +235,7 @@ class Listener:
             x = np.concatenate([np.zeros(int(before * SR), np.float32), audio.astype(np.float32), np.zeros(int(after * SR), np.float32)])
             text = re.sub(r"\s+", " ", self.model.recognize(x, sample_rate=SR) or "").strip()
             if text and not re.search(r"[^\x00-ɏ -⃿]", text):
-                return fix_names(text)
+                return fix_people(fix_names(text))
         return ""
 
     def where(self, audio, phrase):
