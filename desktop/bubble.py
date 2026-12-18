@@ -66,6 +66,14 @@ TASK_WORDS = re.compile(r"\b(research|find (me |out )?(\w+ ){1,5}(on|about|for|f
 DIRECT = re.compile(r"\b(open|launch|click|press|tap|type (it|this|that|here|in|into)|scroll|play|pause|resume|skip|volume|mute|close|switch|go (to|back)|show me|this|here|screen|window|tab|zoom|copy|paste|undo|minimi[sz]e|maximi[sz]e|louder|quieter|next|previous|stop|right now|in front of me)\b", re.I)
 # "actually, do X instead", "scratch that, X": the new request replaces the running one
 SUPERSEDE = re.compile(r"^\W*(?:no\W+|okay\W+|ok\W+|wait\W+|hold on\W+)*(actually|instead|scratch that|forget (?:that|it)|never ?mind|change of plan|cancel that|drop that)\b[,.\s]*(.+)$", re.I)
+def route_busy(text, running, most):
+    """A new request while Friday is busy: "job" (it runs alongside, in the background) or "queue" (a direct action on the screen has to wait its turn)."""
+    q = re.match(r"\W*(what|who|when|where|why|how|is|are|can|could|does|do|did|tell me|any)\b", text, re.I)
+    if len(text.split()) >= 4 and not q and not DIRECT.search(text) and running < most:
+        return "job"
+    return "queue"
+
+
 ANSWER_CALLS = re.compile(r"\b(?:(stop|don'?t|do not|no more)\W+(?:answering|answer|picking up|pick up)|(?:answer|pick up|take)\W+(?:all )?my (?:whatsapp )?calls?)\b(?:\W+my (?:whatsapp )?calls?)?", re.I)
 
 
@@ -258,7 +266,7 @@ class App:
                 raise RuntimeError("I couldn't listen to the call sound: " + source.error)
             threading.Thread(target=self._esc_ends_call, daemon=True).start()
             self.note(f"{'Answering a call from' if incoming else 'On a call with'} {name}. Esc or click me to end it.", 600)
-            c = callmod.Call(source=source, speak=self.mouth.say, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
+            c = callmod.Call(source=source, speak=self._say_on_call, speaking=lambda: self.mouth.speaking, vad=listen.Vad(), hear=self.ears.hear, stop=self.call_stop,
                              think=lambda msgs: (self.agent._llm(msgs, tools=False).get("content") or ""), driver=self.wa if incoming else whatsapp.WhatsApp(self.confirm), caller=name if incoming else "",
                              max_secs=240 if incoming else 420, idle_secs=20 if incoming else 30)
             summary = c.answer() if incoming else c.run(name, purpose)
@@ -282,6 +290,15 @@ class App:
         self.mouth.say(summary)
         log.info("call finished")
 
+    def _say_on_call(self, text):
+        """Friday's voice on a call: first make sure Windows hasn't turned her down."""
+        try:
+            import sound
+            sound.restore_own_volume()
+        except Exception:  # noqa: BLE001
+            pass
+        self.mouth.say(text)
+
     def _watch_calls(self):
         """With "answer my calls" on, and the laptop otherwise free, an incoming WhatsApp call is picked up after a few rings and Friday takes a message.
         A ring is heard first (WhatsApp's own sound, read from Windows), then the Accept button is looked for: no guessing at a window that may not exist.
@@ -293,7 +310,7 @@ class App:
         while True:
             time.sleep(0.8)
             tick += 1
-            if tick % 25 == 1 and not self.in_call:  # every ~20 s, and at start: Windows can leave Friday's own volume at 0 after a call
+            if tick % (2 if self.in_call else 25) == 1:  # every ~20 s (every 1.6 s on a call): Windows turns Friday down while a call is on the speakers, even to 0
                 n = sound.restore_own_volume()
                 if n:
                     log.info("Friday's own volume had been turned down by Windows; back to full")
@@ -317,13 +334,13 @@ class App:
                 who = self.wa.incoming()
             except Exception:  # noqa: BLE001
                 who = None
-            if who and time.time() - began >= 7:  # a few rings, in case Pookie picks up themselves
+            if who and time.time() - began >= 5:  # a few rings, in case Pookie picks up themselves
                 beats, began, told = [], 0.0, False
                 log.info("answering the call for Pookie")
                 self._call(who, "", incoming=True)
             elif not who and not told and time.time() - began > 6:
                 told = True
-                log.info("ringing, but no Accept button found; WhatsApp shows: %s", self.wa.labels())
+                log.info("ringing, but no Accept button found; windows: %s; buttons: %s", self.wa.windows_seen(), self.wa.labels())
 
     def _harvest_contacts(self):
         """Names from her own WhatsApp chat list (what is on screen), kept on this PC, so "Rianch" can be heard as Reyaansh. Reads only; every 15 minutes."""
@@ -352,7 +369,10 @@ class App:
     def _meanwhile(self, text, sure):
         """Said while a task runs: talk is answered at once, another task waits for its turn."""
         answer = self.agent.aside(text)
-        if answer is None:
+        if answer is None and route_busy(text, len(self.jobs.running()), self.jobs.MOST) == "job" and not self.pending:
+            log.info("a second task, so it runs alongside the first")  # two things at once: this one goes to the background
+            self.mouth.say(self.start_job(text))
+        elif answer is None:
             self.todo.append((text, sure))
             log.info("another task is waiting (%d)", len(self.todo))
             self.mouth.say(random.choice(("Okay, that's next.", "Got it, right after this.", "Sure, next.")))

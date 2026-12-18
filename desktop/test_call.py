@@ -196,7 +196,7 @@ def test_incoming_detection_reads_only_a_small_ringing_window():
 
 def test_yes_no_understands_natural_answers():
     import voice
-    for t, want in [("yes", True), ("yes do it please", True), ("yeah go ahead", True), ("okay send it", True), ("no", False), ("no leave it", False), ("don't send it", False), ("wait", False),
+    for t, want in [("yes call him and tell him about the meeting", True), ("no don't call him I want you to do background work", False), ("yes", True), ("yes do it please", True), ("yeah go ahead", True), ("okay send it", True), ("no", False), ("no leave it", False), ("don't send it", False), ("wait", False),
                     ("open my downloads", None), ("what is the weather like today in London", None)]:
         assert voice.yesno(t) is want, (t, voice.yesno(t))
     print("yes/no ok")
@@ -229,6 +229,21 @@ def test_work_goes_to_the_background_and_direct_actions_do_not():
     for t in ["open youtube and play lofi", "click the blue button on this page", "type hello in the box here", "what is the weather today in london", "close this tab"]:
         assert not bg(t), t
     print("background routing ok")
+
+
+def test_two_tasks_at_once():
+    import re
+    src = open(os.path.join(os.path.dirname(__file__), "bubble.py"), encoding="utf-8").read()
+    ns = {}
+    exec("import re\n" + re.search(r"^TASK_WORDS = .*?re\.I\)\nDIRECT = .*?re\.I\)\n", src, re.M | re.S).group(0) + re.search(r"^def route_busy.*?\n\n\n", src, re.M | re.S).group(0), ns)
+    rb = ns["route_busy"]
+    assert rb("compare the prices of these two phones for me", 0, 3) == "job"
+    assert rb("collect all the invoices from my email into one folder", 2, 3) == "job"
+    assert rb("collect all the invoices from my email into one folder", 3, 3) == "queue"  # the third job is the limit
+    assert rb("open youtube and play lofi", 0, 3) == "queue" and rb("what is the weather in london today", 0, 3) == "queue"
+    import jobs
+    assert jobs.Jobs.MOST == 3
+    print("two tasks at once ok")
 
 
 def test_a_new_request_supersedes_the_running_one():

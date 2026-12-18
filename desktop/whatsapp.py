@@ -59,7 +59,7 @@ class WhatsApp:
             except Exception:  # noqa: BLE001
                 continue
             buttons = [e["name"] for e in els if e["kind"] == "button"]
-            if any(re.fullmatch(r"(accept|answer)( call)?", n.strip(), re.I) for n in buttons) and any(re.fullmatch(r"(decline|reject)( call)?", n.strip(), re.I) for n in buttons):
+            if any(re.fullmatch(r"(accept|answer)( call| video call| voice call)?", n.strip(), re.I) for n in buttons):  # the Decline button is named differently from time to time: Accept alone is enough
                 self.ring = hwnd
                 words = [e["name"].strip() for e in els if e["kind"] in ("text", "dataitem") and 1 < len(e["name"].strip()) < 40
                          and not re.search(r"whatsapp|call|accept|decline|answer|incoming|ringing|video|voice", e["name"], re.I)]
@@ -76,6 +76,15 @@ class WhatsApp:
                 except Exception:  # noqa: BLE001
                     pass
         return sorted(set(out))[:12]
+
+    def windows_seen(self):
+        """What WhatsApp has open (program, size, whether it has a title): for the log when a ring was heard and no Accept button was found."""
+        out = []
+        for hwnd, title, exe in self.h.windows():
+            if exe.startswith("whatsapp") or "whatsapp" in title.lower():
+                l, t, r, b = self.h._rect(hwnd)
+                out.append(f"{exe} {r - l}x{b - t}")
+        return out
 
     def accept(self):
         self._invoke(r"(accept|answer)( call)?")

@@ -12,7 +12,7 @@ import webbrowser
 from common import DATA, log
 
 DIR = DATA / "jobs"
-START = re.compile(r"\b(in the background|on your own|by yourself|as (my )?second me|like (a |my )?second me|while i('m| am)\b|take your time|when you('re| are) done)", re.I)
+START = re.compile(r"\b((in the |do (it|that|this|them) (in )?(the )?)?background( (work|task|tasks|job|jobs))?|on your own|by yourself|as (my )?second me|like (a |my )?second me|while i('m| am)\b|take your time|when you('re| are) done)", re.I)
 _LEAD = r"^\W*((okay|ok|friday|now|so|hey|and|please|can you|alright|come( here| back)?)\W+)*"
 SHOW = re.compile(_LEAD + r"(show (it to )?me( now)?( (it|that|this|the (job|work|results?|page|screen|window)|your (work|screen)|what you.{0,40}|yourself))?"
                   r"|let me see( it| that)?|bring it (up|here))\W*(now|please|friday)?\W*$", re.I)
@@ -90,7 +90,7 @@ class Job:
 
 class Jobs:
     """The list of jobs, and what "show me", "hide it" and "how's it going" mean for them."""
-    MOST = 2
+    MOST = 3
 
     def __init__(self, app, make_agent):
         self.app, self.make_agent, self.all, self.shown = app, make_agent, [], None
@@ -101,7 +101,7 @@ class Jobs:
     def start(self, goal):
         """None when it started, or the reason it didn't."""
         if len(self.running()) >= self.MOST:
-            return "I'm already on two things. Let one finish, or tell me to drop the job."
+            return "I'm already on three things. Let one finish, or tell me to drop a job."
         for old in self.all[:-4]:  # finished long ago: give the memory of its window back
             if old.state not in ("working", "waiting") and old is not self.shown and old.agent:
                 old.agent.web.close()

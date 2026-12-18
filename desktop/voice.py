@@ -40,16 +40,18 @@ AWAKE_MOST = 30 * 60  # seconds without a word before an open conversation close
 YES = re.compile(r"^\W*(yes|yeah|yep|yup|ya|haan?|sure|go ahead|do it|okay|ok|send it|yes please|yes do it)(\W+(friday|please))?\W*$", re.I)
 NO = re.compile(r"^\W*(no|nope|nah|don't|do not|cancel|stop|nahi|wait)\b", re.I)
 _YES_START = re.compile(r"^\W*(yes|yeah|yep|yup|ya|haan?|sure|ok(ay)?|go ahead|do it|send it|please do|absolutely|correct|right|confirm|alright|fine|why not)\b", re.I)
+_STRONG_YES = re.compile(r"^\W*(yes|yeah|yep|yup|haan?|sure|go ahead|do it|please do|absolutely|confirm)\b", re.I)
 _NO_ANY = re.compile(r"\b(no|nope|nah|nahi|don'?t|do not|stop|cancel|wait|never ?mind|leave it|not now)\b", re.I)
 
 
 def yesno(text):
     """True for a yes, False for a no, None if it was neither. Short natural answers count ("yes do it please", "no leave it"), not only a bare word."""
-    if len(text.split()) > 6:
-        return None
-    if _NO_ANY.search(text):
+    words = text.split()
+    if _NO_ANY.search(" ".join(words[:8])):
         return False
-    return True if _YES_START.match(text) else None
+    if _STRONG_YES.match(text):  # "yes call him and tell him about the meeting": a yes at any length
+        return True
+    return True if len(words) <= 6 and _YES_START.match(text) else None
 
 
 NOISE = re.compile(r"^\W*(thank you|thanks for watching|you|bye|\[.*\]|\(.*\))?\W*$", re.I)  # what Whisper invents from silence
