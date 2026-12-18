@@ -163,6 +163,17 @@ class App:
             self.note(f"“{text[:60]}”")
             threading.Thread(target=self._do, args=(text, sure), daemon=True).start()
 
+    def prefetch(self, text):
+        """A head start for the model while the sentence is being confirmed. Never for a command that needs no model, a yes/no, a stop or a waiting question."""
+        if self.pending or self.agent.busy or self.agent.handed or stops(text) or CANCEL.match(text) or YES.match(text) or NO.match(text) or len(text.split()) < 3:
+            return
+        try:
+            if quick.steps(text):
+                return
+        except Exception:
+            return
+        self.agent.prefetch(text)
+
     def _meanwhile(self, text, sure):
         """Said while a task runs: talk is answered at once, another task waits for its turn."""
         answer = self.agent.aside(text)

@@ -42,6 +42,11 @@ NO = re.compile(r"^\W*(no|nope|nah|don't|do not|cancel|stop|nahi|wait)\b", re.I)
 NOISE = re.compile(r"^\W*(thank you|thanks for watching|you|bye|\[.*\]|\(.*\))?\W*$", re.I)  # what Whisper invents from silence
 
 
+def echoing_now(ears):
+    m = ears.app.mouth
+    return m.speaking or time.time() - m.last < 0.5
+
+
 def level(c):
     return float(np.sqrt(np.mean(c.astype(np.float32) ** 2)))
 
@@ -483,13 +488,13 @@ class Ears(threading.Thread):
     def _take(self, read, frames, noise, direct, wait):
         """Record until the sentence is really over, then decide whether it was meant for Friday."""
         heard = last = checked = 0.0  # seconds of audio, not the clock: the queue may be catching up
-        voiced, guess, spot, start, turn, others, mine_until, far = wait == 0, None, None, 0, 0.0, 0, 0.0, 0
+        voiced, guess, spot, start, turn, others, mine_until, far, early = wait == 0, None, None, 0, 0.0, 0, 0.0, 0, False
         while heard < (25 if direct else 60):
             c = read()[0]
             heard += CHUNK / SR
             frames.append(c)
             if self.vad(c) > 0.4 and (not direct or level(c) > 0.3 * self.near):  # talk further away (a video, other people) doesn't count as Pookie
-                last, voiced, guess = heard, True, None
+                last, voiced, guess, early = heard, True, None, False
             elif direct and self.vad.last > 0.4:
                 far += 1
             pause = heard - last
@@ -520,6 +525,11 @@ class Ears(threading.Thread):
                     spot = Guess(self.hear, np.concatenate(frames[start:]))
             if voiced and guess is None and pause > (0.3 if direct else 0.6):  # start reading the words during the pause, not after it
                 guess = Guess(self.read if direct else self.hear_wake, np.concatenate(frames), self.over if direct else None)
+            if voiced and guess and direct and not early and guess.ready() and guess.out and (self.who is None or mine_until > 0) and not echoing_now(self):
+                early = True  # the words are known before the silence has proved the sentence is over: the model starts on them now
+                said = guess.out
+                call = WAKE.search(said)
+                self.app.prefetch((said[call.end():] if call else said).strip(" ,.!?-"))
             if voiced and guess and direct and pause > 0.85:
                 guess.join()  # the laptop is busy: wait for the words here, or the next sentence would run into this one
             if voiced and guess and guess.ready() and pause > (guess.patience() if direct else 0.6):
