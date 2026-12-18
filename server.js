@@ -193,6 +193,7 @@ async function llm(messagesOut, fast = false) {
       } catch { /* try the next one */ }
     }
   }
+  let googleNote = GOOGLE_AI_KEY ? '' : 'no GOOGLE_AI_KEY on this server';
   // Google AI Studio (cloud brain — free Gemini, works without FreeLLMAPI)
   // On Render there is no FreeLLMAPI, so one Gemini hiccup (429/503) used to fail the whole reply:
   // retry once, then try a second free Gemini model.
@@ -212,9 +213,10 @@ async function llm(messagesOut, fast = false) {
           if (text) return { text, model: tries[i] };
           console.warn(`[llm] google ai ${tries[i]} gave an empty reply`);
         } else {
+          googleNote = `Gemini ${r.status}`;
           console.warn(`[llm] google ai ${tries[i]} ${r.status}:`, (await r.text()).slice(0, 300));
         }
-      } catch (e) { console.warn(`[llm] google ai ${tries[i]} failed:`, e.message); }
+      } catch (e) { googleNote = `Gemini ${e.message}`; console.warn(`[llm] google ai ${tries[i]} failed:`, e.message); }
       if (i < tries.length - 1) await new Promise((ok) => setTimeout(ok, 1500));
     }
   }
@@ -245,7 +247,7 @@ async function llm(messagesOut, fast = false) {
     }
     lastError = `FreeLLMAPI ${r.status}: ${(await r.text()).slice(0, 200)}`;
   }
-  throw new Error(lastError);
+  throw new Error(googleNote ? `${googleNote}; then ${lastError}` : lastError);
 }
 
 // Pulls the hidden [[REMEMBER]] and [[FACT]] lines out of a reply and saves them.
