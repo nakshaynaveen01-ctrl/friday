@@ -260,7 +260,20 @@ def play(what="", where="", said=""):
             return _youtube_play(want)
         return resume()
     out = _spotify_play(want, bool(re.search(r"\bplaylist\b", both)))
-    return out or (_youtube_play(want) if want else Said("What should I play?"))
+    out = out or (_youtube_play(want) if want else Said("What should I play?"))
+    return _once_more(out, want, both)
+
+
+NOT_PLAYING = re.compile(r"didn't start|no sound is coming|can't hear it yet|didn't open", re.I)
+
+
+def _once_more(out, want, both):
+    """Nothing audible on the speakers: try once more, then say plainly that it isn't playing. Not for "another device": that needs Pookie."""
+    if not want or not NOT_PLAYING.search(out) or "another device" in out:
+        return out
+    log.info("music: not audible, trying once more")
+    again = _spotify_play(want, bool(re.search(r"\bplaylist\b", both))) if "youtube" not in both else _youtube_play(want)
+    return again if again and not NOT_PLAYING.search(again) else Said(f"I tried twice, but {want} isn't playing. {out}")
 
 
 def resume():

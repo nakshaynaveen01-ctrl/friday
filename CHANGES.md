@@ -99,3 +99,20 @@ unless told not to. Every Friday click was 0.5 s of nothing. Friday now passes `
 **Not measured:** the real WhatsApp, Spotify and Brave windows (I don't touch your windows), so the gain there is expected, not proven. Steps are not yet
 re-run automatically when an acknowledged press changes nothing visible, because a repeat could do the same thing twice (a second download, say); that
 case is still reported to the model as before.
+
+## Phase 4: voice, mic and music (19 Dec 2026)
+
+**What changed**
+1. **Voice sample, 4 conditions.** Right-click the orb, then "learn my voice". It now asks for 4 lines: normal, quietly, from across the room, with music or TV on. A voiceprint is saved for each, and she matches against the best of them. Numbers only, never audio. The previous print is kept as `owner.old.npy` so a bad re-record can be undone.
+2. **Lower bar, and a question instead of a wall.** Full sentences need 0.42 (was 0.50), short phrases 0.30 (was 0.35). A score just under the bar (within 0.08) no longer gets silently ignored: she asks **"Pookie, is that you?"** and carries on only after your "yes". A clear mismatch is still ignored with no question. "Stop" still works from anyone.
+3. **Mic auto-reconnect.** A dropped mic is reopened quietly. After 2 failures in a row she says "I can't reach the microphone, Pookie. I'll keep trying." and backs off to every 5 s after 5 failures. The log says "the microphone is back" when it returns.
+4. **Music check + one retry.** She already checked Windows audio for sound from Spotify/Brave on the speakers Windows uses. New: if nothing is audible she retries once, then says "I tried twice, but X isn't playing". No pointless retry for "playing on another device".
+5. **Contact names.** The speech model can't take a custom word list, so the names harvested from your WhatsApp chat list (`contacts.json`) are matched by sound after listening. Now also when a name is said alone or after "open chat", "who is", "where is" and similar. Stays on this laptop.
+
+**Tests:** 4 new automated tests (voice bands and re-record backup, "is that you?" yes/no/mismatch, music retry, names). Everything passes.
+
+**Not measured (needs you in the room):** the re-record itself, the real score numbers on your voice, and the question prompt. Before re-recording there was no owner print at all (the lock was effectively off), so there is no before/after number yet.
+
+**Mic power saving (guidance, nothing changed):** Windows may switch a USB mic off to save power. To stop that: Device Manager, "Universal Serial Bus controllers", each "USB Root Hub", Properties, Power Management, untick "Allow the computer to turn off this device". Also Settings, System, Power, USB settings, "USB selective suspend" Disabled. I did not change these.
+
+**Known limit:** the "yes" to "is that you?" is too short to voice-check, so someone else nearby could say it.

@@ -16,13 +16,17 @@ MODEL = DATA / "voxceleb_resnet34_LM.onnx"
 PRINT = DATA / "owner.npy"
 URL = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx"
 SHA256 = "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068"
-THRESHOLD, SHORT, LONG = 0.5, 0.35, 2.6  # a full sentence must match well; a word or two (with the pause after it) gives less to go on
+THRESHOLD, SHORT, LONG = 0.42, 0.30, 2.6  # a full sentence must match well; a word or two (with the pause after it) gives less to go on. Lowered in Phase 4 (was 0.50 / 0.35): a score just under it is no longer thrown away but asked about
+UNSURE = 0.08  # a score this close under the bar is "close": Friday asks "Pookie, is that you?" instead of ignoring it
+PRINTS = DATA / "owner_all.npy"  # one voiceprint per way of speaking (normal, quiet, far, noisy); numbers only, never audio
 MIN_SECONDS = 0.8  # "yes" and "stop" are too short to judge
-LINES = [
-    "Hey Friday, what's the weather like today?",
-    "Hey Friday, open my email and read the latest message.",
-    "Hey Friday, remind me to call the supplier in ten minutes.",
+CONDITIONS = [  # (how to speak, what to read): the same voice sounds different in each, so each is learnt
+    ("normal, at your usual distance", "Hey Friday, what's the weather like today?"),
+    ("quietly, like late at night", "Hey Friday, open my email and read the latest message."),
+    ("from across the room, a bit louder", "Hey Friday, remind me to call the supplier in ten minutes."),
+    ("with music or the TV on", "Hey Friday, play something good and turn the volume down a little."),
 ]
+LINES = [line for _, line in CONDITIONS]
 
 
 USUAL = DATA / "usual_voice.npy"  # the voice that keeps saying "Hey Friday": numbers only, never audio, only on this PC
@@ -106,8 +110,25 @@ def embed(audio):
 
 
 def enroll(clips):
-    mean = np.mean([embed(c) for c in clips], axis=0)
+    """Save the voiceprint. The old one is kept as owner.old.npy so a bad re-record can be undone."""
+    embs = np.array([embed(c) for c in clips], dtype=np.float32)
+    mean = embs.mean(axis=0)
+    for f in (PRINT, PRINTS):
+        if f.exists():
+            f.replace(f.with_suffix(".old.npy"))
     np.save(PRINT, mean / np.linalg.norm(mean))
+    np.save(PRINTS, embs)
+
+
+def score(audio):
+    """How much this sounds like the owner: the best match with any of the ways they were recorded (or the average)."""
+    v = embed(audio)
+    best = float(v @ np.load(PRINT))
+    try:
+        best = max(best, float((np.load(PRINTS) @ v).max()))
+    except (OSError, ValueError):
+        pass
+    return best
 
 
 def forget():
@@ -119,10 +140,21 @@ def active():
     return MODEL.exists() and PRINT.exists()
 
 
-def is_owner(audio):
-    """True when the lock is off, the clip is too short to judge, or it sounds like the owner."""
+def judge_score(s, seconds):
+    """"yes", "maybe" (close: ask) or "no" for a score."""
+    bar = THRESHOLD if seconds > LONG else SHORT
+    return "yes" if s >= bar else "maybe" if s >= bar - UNSURE else "no"
+
+
+def verdict(audio):
+    """"yes" when the lock is off, the clip is too short to judge, or it clearly sounds like the owner; "maybe" when it is close; else "no"."""
     if not active() or len(audio) < MIN_SECONDS * SR:
-        return True
-    s = float(embed(audio) @ np.load(PRINT))
-    log.info("voice score %.2f", s)
-    return s >= (THRESHOLD if len(audio) > LONG * SR else SHORT)
+        return "yes"
+    s = score(audio)
+    v = judge_score(s, len(audio) / SR)
+    log.info("voice score %.2f (%s)", s, v)
+    return v
+
+
+def is_owner(audio):
+    return verdict(audio) == "yes"

@@ -366,6 +366,9 @@ class Ears(threading.Thread):
                 q = queue.Queue(maxsize=375)  # 30 s
 
                 def got(data, *_):
+                    if self.mic_fails:
+                        log.info("the microphone is back")
+                        self.mic_fails = 0
                     m = self.app.mouth
                     self.voice, self.voice_at = bands(data[:, 0], SR, max(self.floor, 120)), time.time()
                     if not q.full():
@@ -382,10 +385,14 @@ class Ears(threading.Thread):
                     with AUDIO:
                         mic.close(ignore_errors=True)
             except Exception:
-                log.info("the microphone went away (the laptop slept, or it was unplugged); trying again")
+                self.mic_fails += 1
+                log.info("the microphone went away (the laptop slept, or it was unplugged); trying again (%d)", self.mic_fails)
                 self.app.set_state("off")
                 self.beat = time.time()
-                time.sleep(0.7)
+                if self.mic_fails == 2:  # one drop is mended quietly; twice in a row is worth saying
+                    self.app.show("I can't reach the microphone.", "I keep trying; check it is plugged in", 10)
+                    self.app.mouth.say("I can't reach the microphone, Pookie. I'll keep trying.")
+                time.sleep(0.7 if self.mic_fails < 5 else 5)
 
     def _loop(self, read):
         pre, noise, gen = collections.deque(maxlen=18), 200.0, self.gen
@@ -590,16 +597,37 @@ class Ears(threading.Thread):
         except Exception:
             log.exception("live words failed")
 
-    def judge(self, audio, direct, text=None):
+    asking = False
+    mic_fails = 0
+
+    def _is_that_you(self, audio, direct, text):
+        """A close voice match: ask once, and treat what was said as Pookie's only after a yes."""
+        try:
+            log.info("voice is close: asking if it is Pookie")
+            if self.app.confirm("Pookie, is that you?"):
+                self.judge(audio, direct, text, vouched=True)
+            else:
+                log.info("not Pookie: ignored")
+        finally:
+            self.asking = False
+
+    def judge(self, audio, direct, text=None, vouched=False):
         began = time.time()
         if len(audio) < 0.35 * SR:
             return
         text = (self.read(audio) if direct else self.hear_wake(audio)) if text is None else text
         if not direct and not (STRICT if self.strict else WAKE).search(text):
             return
-        if not stops(WAKE.sub("", text, count=1)) and not voice_id.is_owner(audio):  # anyone may make her stop
-            log.info("ignored: not the owner's voice")
-            return
+        if not vouched and not stops(WAKE.sub("", text, count=1)):  # anyone may make her stop
+            who = voice_id.verdict(audio)
+            if who == "no":
+                log.info("ignored: not the owner's voice")
+                return
+            if who == "maybe":  # close but not sure: ask, and carry on only if Pookie says yes
+                if not self.asking:
+                    self.asking = True
+                    threading.Thread(target=self._is_that_you, args=(audio, direct, text), daemon=True).start()
+                return
         call, sure = WAKE.search(text), False
         woke = not direct or call is not None
         if not woke and self.slept > began - len(audio) / SR - 1:  # put to sleep while this was being said
@@ -607,7 +635,7 @@ class Ears(threading.Thread):
         rest = (text[call.end():] if call else text).strip(" ,.!?-") if woke else text  # whatever was said before "Hey Friday" wasn't for her
         if not stops(rest) and self.app.mouth.echo(text):
             return
-        if self.strict_echo and not (call or addressed(text) or stops(rest) or voice_id.is_owner(audio)):  # she was speaking: she stops for Pookie's own voice, or for her name; other voices and her own echo don't stop her, and she carries on
+        if self.strict_echo and not (vouched or call or addressed(text) or stops(rest) or voice_id.is_owner(audio)):  # she was speaking: she stops for Pookie's own voice, or for her name; other voices and her own echo don't stop her, and she carries on
             log.info("ignored while speaking: not Pookie's voice and not addressed to Friday")
             return
         if not direct and rest:  # she woke up and there is more: read it properly
@@ -642,10 +670,10 @@ class Ears(threading.Thread):
 
 
 def learn(ears, on_line):
-    """Record the three lines, one by one, and save the voiceprint. Returns True if it worked."""
+    """Record the four lines (normal, quiet, far, noisy), one by one, and save the voiceprint. Returns True if it worked."""
     clips = []
-    for i, line in enumerate(voice_id.LINES):
-        on_line(i, line)
+    for i, (how, line) in enumerate(voice_id.CONDITIONS):
+        on_line(i, line, how)
         time.sleep(0.4)
         ears.record = []
         end, spoke, last = time.time() + 14, False, time.time()

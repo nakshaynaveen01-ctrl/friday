@@ -621,6 +621,94 @@ def test_whatsapp_driver_gate():
     print("whatsapp gate ok")
 
 
+def test_phase4_voice_bands_and_four_conditions(tmp_path=None):
+    import tempfile, pathlib
+    import numpy as np
+    import voice_id
+    assert len(voice_id.CONDITIONS) == 4 and voice_id.LINES == [l for _, l in voice_id.CONDITIONS]
+    assert voice_id.THRESHOLD < 0.5 and voice_id.SHORT < 0.35  # lowered
+    assert voice_id.judge_score(0.45, 3) == "yes" and voice_id.judge_score(0.38, 3) == "maybe" and voice_id.judge_score(0.2, 3) == "no"
+    assert voice_id.judge_score(0.32, 1.5) == "yes" and voice_id.judge_score(0.25, 1.5) == "maybe" and voice_id.judge_score(0.1, 1.5) == "no"
+    d = pathlib.Path(tempfile.mkdtemp())
+    old = (voice_id.PRINT, voice_id.PRINTS, voice_id.embed, voice_id.MODEL)
+    try:
+        voice_id.PRINT, voice_id.PRINTS = d / "owner.npy", d / "owner_all.npy"
+        voice_id.MODEL = d / "m.onnx"; voice_id.MODEL.write_bytes(b"x")
+        vecs = {0: np.array([1, 0, 0], np.float32), 1: np.array([0, 1, 0], np.float32)}
+        voice_id.embed = lambda a: vecs[int(a[0])]
+        voice_id.enroll([np.zeros(10, np.float32), np.ones(10, np.float32)] * 2)
+        voice_id.enroll([np.zeros(10, np.float32)] * 4)  # a re-record keeps the old one
+        assert (d / "owner.old.npy").exists() and (d / "owner_all.old.npy").exists()
+        voice_id.enroll([np.zeros(10, np.float32), np.ones(10, np.float32)] * 2)
+        # quiet voice matches one condition even though it is far from the average
+        assert voice_id.score(np.ones(10, np.float32)) > 0.99
+    finally:
+        voice_id.PRINT, voice_id.PRINTS, voice_id.embed, voice_id.MODEL = old
+    print("voice bands ok")
+
+
+def test_phase4_close_voice_asks_pookie_is_that_you():
+    import time
+    import numpy as np, threading
+    import voice, voice_id
+    asked, heard = [], []
+    app = types.SimpleNamespace(confirm=lambda q: asked.append(q) or ANSWER[0], heard=lambda *a: heard.append(a), live=lambda t: None,
+                                mouth=types.SimpleNamespace(echo=lambda t: False, stop=lambda: None, speaking=False), greet=lambda: None, pending=None, wake=None)
+    e = object.__new__(voice.Ears)
+    e.app, e.strict, e.strict_echo, e.slept, e.who, e.near, e.heard_at = app, False, False, 0, None, 0.0, 0
+    e.wake = lambda loud: None
+    e._same = lambda a: None
+    old = voice_id.verdict
+    audio = np.zeros(int(2 * voice.SR), np.float32)
+    try:
+        ANSWER = [True]
+        voice_id.verdict = lambda a: "maybe"
+        e.judge(audio, True, text="open my notes please")
+        for _ in range(100):
+            if heard:
+                break
+            time.sleep(0.05)
+        assert asked == ["Pookie, is that you?"] and heard, (asked, heard)  # yes: carried on
+        asked.clear(); heard.clear(); ANSWER = [False]
+        e.judge(audio, True, text="open my notes please")
+        time.sleep(0.5)
+        assert asked == ["Pookie, is that you?"] and not heard  # no: ignored
+        asked.clear()
+        voice_id.verdict = lambda a: "no"
+        e.judge(audio, True, text="open my notes please")
+        time.sleep(0.2)
+        assert not asked and not heard  # clear mismatch: not even asked
+    finally:
+        voice_id.verdict = old
+    print("is that you ok")
+
+
+def test_phase4_music_retries_once_then_says_so():
+    import music
+    calls = []
+    music._spotify_play = lambda w, p: calls.append(1) or music.Said("I pressed Play in Spotify, but it didn't start. Nothing new is playing.")
+    out = music.play("Believer", "spotify", "play believer")
+    assert len(calls) == 2 and "tried twice" in out and "Believer" in out, (calls, out)
+    calls.clear()
+    seq = [music.Said("I pressed Play in Spotify, but it didn't start."), music.Said("Playing Believer.")]
+    music._spotify_play = lambda w, p: seq[len(calls) - 1] if calls.append(1) is None else None
+    assert music.play("Believer", "spotify", "") == "Playing Believer." and len(calls) == 2
+    calls.clear()
+    music._spotify_play = lambda w, p: calls.append(1) or music.Said("Spotify says it's playing, but no sound is coming out of the laptop. It may be playing on another device.")
+    music.play("Believer", "spotify", "")
+    assert len(calls) == 1  # another device: no pointless retry
+    print("music retry ok")
+
+
+def test_phase4_names_found_without_a_verb():
+    import listen
+    P = ["Reyaansh Tetr", "Priya Sharma", "Anabel"]
+    assert listen.fix_people("Rianch", P) == "Reyaansh"
+    assert listen.fix_people("open chat Priyaa Sharma", P) == "open chat Priya Sharma"
+    assert listen.fix_people("I like the weather", P) == "I like the weather"
+    print("names ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

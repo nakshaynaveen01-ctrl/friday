@@ -45,7 +45,7 @@ def _names():
 
 # ---- names by how they sound: "Rianch", "Ryan Stetter" and "Rev Aansh Tetr" are all Reyaansh Tetr ----
 CONTACTS = ROOT / "memory" / "desktop" / "contacts.json"  # names seen in her own WhatsApp chat list; stays on this PC
-BEFORE_NAME = re.compile(r"\b(call|phone|ring|dial|message|text|tell|ask|email|e-mail|ping|whatsapp|remind|meet|with|to|from|for|about|and|hi|hey|hello)\W*$", re.I)
+BEFORE_NAME = re.compile(r"(^\W*$|\b(call|calling|phone|ring|dial|message|text|tell|ask|email|e-mail|ping|whatsapp|remind|meet|with|to|from|for|about|and|hi|hey|hello|named|called|by|of|did|has|is|was|where|where's|who|show|open|chat)\W*$)", re.I)  # Phase 4: also at the start of a sentence and after a few more words, so a name said alone or after "open chat" is matched to her contacts too
 _CHANGES = (("sch", "s"), ("tch", "s"), ("ph", "f"), ("ck", "k"), ("kh", "k"), ("gh", "g"), ("sh", "s"), ("ch", "s"), ("ts", "s"), ("th", "t"), ("dh", "d"), ("bh", "b"),
             ("ee", "i"), ("oo", "u"), ("aa", "a"))
 _LIKE = str.maketrans({"w": "v", "z": "s", "q": "k", "x": "k", "c": "k", "y": "i"})

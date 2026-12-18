@@ -741,7 +741,7 @@ class App:
     def _learn(self):
         if not voice_id.ensure_model() or self.ears.model is None:
             return self.show("I'm not ready to learn your voice yet.", "try again in a minute", 6)
-        ok = learn(self.ears, lambda i, line: self.show(f"“{line}”", f"read this out loud ({i + 1} of 3)", 30))
+        ok = learn(self.ears, lambda i, line, how="": self.show(f"“{line}”", f"{i + 1} of 4: read this out loud, {how}", 30))
         self.show("Got it. I only listen to you now." if ok else "I didn't hear that clearly.", "" if ok else "right-click me and try again", 6)
 
     def _tick(self):
