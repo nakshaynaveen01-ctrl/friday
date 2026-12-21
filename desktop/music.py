@@ -117,7 +117,7 @@ def _press(h, find, works, secs=5):
             raise
         except ValueError:
             pass
-        if _wait(works, secs if way != "quiet" else 3.5):
+        if _wait(works, min(secs, 4) if way != "quiet" else 3.0):
             log.info("play: worked (%s)", way)
             return True
         log.info("play: no sound after the %s press", way)
@@ -259,6 +259,7 @@ def _youtube_play(want):
 
 # ---- what Friday calls ----
 def play(what="", where="", said=""):
+    began = time.time()
     both = f"{what} {where} {said}".lower()
     want = clean(what)
     if "youtube" in both or re.search(r"\bvideo\b", both) and "spotify" not in both:
@@ -267,15 +268,18 @@ def play(what="", where="", said=""):
         return resume()
     out = _spotify_play(want, bool(re.search(r"\bplaylist\b", both)))
     out = out or (_youtube_play(want) if want else Said("What should I play?"))
-    return _once_more(out, want, both)
+    return _once_more(out, want, both, began)
 
 
 NOT_PLAYING = re.compile(r"didn't start|no sound is coming|can't hear it yet|didn't open", re.I)
 
 
-def _once_more(out, want, both):
+def _once_more(out, want, both, began=0.0):
     """Nothing audible on the speakers: try once more, then say plainly that it isn't playing. Not for "another device": that needs Pookie."""
     if not want or not NOT_PLAYING.search(out) or "another device" in out:
+        return out
+    if began and time.time() - began > 12:  # a slow failure is not tried again: that doubled the wait (F121: 53 s)
+        log.info("music: not audible after %d s, not trying again", time.time() - began)
         return out
     log.info("music: not audible, trying once more")
     again = _spotify_play(want, bool(re.search(r"\bplaylist\b", both))) if "youtube" not in both else _youtube_play(want)

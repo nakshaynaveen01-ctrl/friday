@@ -51,6 +51,23 @@ _RAY_P = _rng0.uniform(0, math.tau, RAYS).astype(np.float32)
 _FR_A = _rng0.uniform(0, math.tau, FRINGE).astype(np.float32)
 _FR_P = _rng0.uniform(0, math.tau, FRINGE).astype(np.float32)
 _STEP = np.linspace(0.0, 1.0, RAY_STEPS, dtype=np.float32)
+NODES, NEAR = 78, 6
+_nk = np.arange(NODES, dtype=np.float32) + 0.5
+_nlat = np.arccos(1 - 2 * _nk / NODES)
+_nlon = (np.pi * (1 + 5 ** 0.5) * _nk).astype(np.float32)
+_NU = np.stack([np.sin(_nlat) * np.cos(_nlon), np.cos(_nlat), np.sin(_nlat) * np.sin(_nlon)], 1).astype(np.float32)
+_ND = np.linalg.norm(_NU[:, None] - _NU[None], axis=2)
+_PAIRS = sorted({tuple(sorted((i, int(j)))) for i in range(NODES) for j in np.argsort(_ND[i])[1:NEAR + 1]})  # each node's nearest neighbours: the candidate links
+_PA, _PB = np.array([a for a, b in _PAIRS]), np.array([b for a, b in _PAIRS])
+_NPH = _rng0.uniform(0, math.tau, (NODES, 3)).astype(np.float32)
+_EPH = _rng0.uniform(0, math.tau, len(_PAIRS)).astype(np.float32)
+_ESTEP = np.linspace(0.0, 1.0, 9, dtype=np.float32)
+RIM_N, DUST_N, ORBIT_N = 150, 70, 110
+AMBER, ICE = np.array((255, 150, 55), np.float32), np.array((200, 235, 245), np.float32)
+_DUST_P = _rng0.uniform(0.04, 0.96, (DUST_N, 2)).astype(np.float32)
+_DUST_T = _rng0.uniform(0, math.tau, DUST_N).astype(np.float32)
+_ORB_A = np.linspace(0, math.tau, ORBIT_N, endpoint=False, dtype=np.float32)
+_HALO = np.exp(-(np.hypot(_X, _Y) - 0.2).clip(0) / 0.09).astype(np.float32) * 0.07
 
 
 def _ease(x):
@@ -99,11 +116,12 @@ class Blob:
         self.since += dt
         onset = loud > 0.3 and self.quiet > 0.35 and self.since > 1.0
         self.quiet = 0.0 if loud > 0.12 else self.quiet + dt
-        if self.morph >= 1.0 and (onset or self.since > (6.5 if state not in ("off",) else 11.0)):
+        if self.morph >= 1.0 and (onset or self.since > (6.5 if self.life > 0.5 else 5.0 if state != "off" else 11.0)):
             self._new_form(loud)
         self.morph = min(1.0, self.morph + dt / 1.7)
         s = _ease(self.morph)
 
+        rest = 1 - self.life
         S = SIZE
         light = np.zeros((S, S, 3), np.float32)
         tint = 0.55 * self.color + 0.45 * VIOLET
@@ -113,10 +131,16 @@ class Blob:
             px, py = x * S - 0.5, y * S - 0.5
             ix, iy = np.floor(px).astype(int), np.floor(py).astype(int)
             fx, fy = px - ix, py - iy
-            ok = (ix >= 0) & (ix < S - 1) & (iy >= 0) & (iy < S - 1)
-            ix, iy, fx, fy, b, colour = ix[ok], iy[ok], fx[ok], fy[ok], b[ok], colour[ok] if colour.ndim == 2 else colour
-            for dx, dy, w in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy), (1, 1, fx * fy)):
-                np.add.at(light, (iy + dy, ix + dx), (w * b)[:, None] * colour)
+            colour = np.broadcast_to(colour, (len(ix), 3))
+            ok = (ix >= 0) & (ix < S - 1) & (iy >= 0) & (iy < S - 1) & (b > 0.003)  # off the picture, or too faint to see: not drawn
+            if not ok.any():
+                return
+            ix, iy, fx, fy, b, colour = ix[ok], iy[ok], fx[ok], fy[ok], b[ok], colour[ok]
+            flat = np.concatenate([iy * S + ix, iy * S + ix + 1, (iy + 1) * S + ix, (iy + 1) * S + ix + 1])  # the four pixels around each point, added up in one go
+            w4 = np.concatenate([(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]) * np.tile(b, 4)
+            col4 = np.tile(colour, (4, 1))
+            for c in range(3):
+                light[..., c] += np.bincount(flat, weights=w4 * col4[:, c], minlength=S * S).reshape(S, S).astype(np.float32)
 
         # the sphere: points on a ball, turning, rippling with each slice of the voice
         ya, xa = 0.33 * t, 0.42 + 0.12 * math.sin(0.2 * t)
@@ -130,34 +154,72 @@ class Blob:
         depth = (pos[:, 2] / 0.26 + 1) / 2  # 0 at the back, 1 at the front
         shade = np.clip(depth, 0, 1) ** 1.3
         colour = (1 - shade)[:, None] * (0.6 * tint + 0.4 * BLUE) + shade[:, None] * (0.7 * self.color + 0.3 * WHITE * 0.8)
-        splat(0.5 + pos[:, 0], 0.5 + pos[:, 1], (0.3 + 0.9 * shade) * 0.6 * (1 + 0.5 * loud), colour)
+        splat(0.5 + pos[:, 0], 0.5 + pos[:, 1], (0.3 + 0.9 * shade) * 0.6 * (self.life + 0.3 * rest) * (1 + 0.5 * loud), colour)  # a little brighter at rest
+
+        if rest > 0.01:
+            # at rest: a glass globe with a web of links that keeps rewiring, an amber glow on one edge, dust, and thin orbits
+            drift = 0.2 * np.stack([np.sin(0.45 * t + _NPH[:, 0]), np.sin(0.38 * t + _NPH[:, 1]), np.sin(0.52 * t + _NPH[:, 2])], 1)
+            nu = _NU + drift
+            nu /= np.linalg.norm(nu, axis=1, keepdims=True)
+            npos = (nu * (0.2 + 0.006 * math.sin(1.3 * t))) @ rot.T
+            near = np.linalg.norm(nu[_PA] - nu[_PB], axis=1)
+            link = np.clip((0.62 - near) / 0.18, 0, 1)  # a link fades in as two points drift close and out as they part
+            ea, eb = npos[_PA], npos[_PB]
+            pts = ea[:, None, :] + (eb - ea)[:, None, :] * _ESTEP[None, :, None]
+            dz = (np.clip((pts[..., 2] / 0.2 + 1) / 2, 0, 1)) ** 1.2
+            flow = 0.55 + 0.45 * np.sin(1.4 * t + _EPH)[:, None]
+            eb_b = (link[:, None] * (0.1 + 0.32 * dz) * flow) * rest
+            ecol = (1 - dz)[..., None] * (0.35 * self.color + 0.65 * ICE) + dz[..., None] * (0.15 * AMBER + 0.85 * ICE)
+            splat((0.5 + pts[..., 0]).ravel(), (0.5 + pts[..., 1]).ravel(), eb_b.ravel(), ecol.reshape(-1, 3))
+            nb = (0.45 + 0.7 * np.clip((npos[:, 2] / 0.2 + 1) / 2, 0, 1)) * (0.6 + 0.4 * np.sin(2 * t + _NPH[:, 0])) * rest
+            splat(0.5 + npos[:, 0], 0.5 + npos[:, 1], nb * 1.1, np.broadcast_to(ICE, (NODES, 3)))
+            ra = np.linspace(-1.7, 1.7, RIM_N, dtype=np.float32) + 0.28 * t  # the amber crescent drifts slowly round the edge
+            rim_i = np.exp(-((np.linspace(-1.7, 1.7, RIM_N, dtype=np.float32)) / 0.95) ** 2)
+            rr_ = 0.213 + 0.014 * (np.abs(np.sin(7 * ra + 2 * t)) ** 2) * rim_i  # a ragged flare that fades along the crescent
+            splat(0.5 + rr_ * np.cos(ra), 0.5 + rr_ * np.sin(ra), rim_i * (0.5 + 0.35 * np.sin(2.2 * t + 5 * ra) ** 2) * rest * 0.9, np.broadcast_to(AMBER, (RIM_N, 3)))
+            dust = 0.5 + 0.5 * np.sin(1.2 * t + _DUST_T)
+            dp = _DUST_P + 0.012 * np.stack([np.sin(0.3 * t + _DUST_T), np.cos(0.26 * t + 2 * _DUST_T)], 1)
+            dcol = np.where((_DUST_T > 3.2)[:, None], AMBER[None] * 0.8 + ICE[None] * 0.2, 0.4 * self.color[None] + 0.6 * ICE[None])
+            splat(dp[:, 0], dp[:, 1], (0.12 + 0.35 * dust ** 2) * rest, dcol)
+            for k, (a_, b_, tilt, spd) in enumerate(((0.47, 0.15, 0.5, 0.11), (0.44, 0.2, -0.7, -0.08))):
+                ox, oy = a_ * np.cos(_ORB_A + spd * t), b_ * np.sin(_ORB_A + spd * t)
+                c_, s_ = math.cos(tilt + 0.05 * math.sin(0.2 * t)), math.sin(tilt + 0.05 * math.sin(0.2 * t))
+                splat(0.5 + ox * c_ - oy * s_, 0.5 + ox * s_ + oy * c_, np.full(ORBIT_N, 0.26, np.float32) * rest, np.broadcast_to(0.5 * self.color + 0.5 * ICE, (ORBIT_N, 3)))
 
         # the burst: a hot core with rays of light thrown outward, longer and wilder with the voice, pink at their tips
         pulse = 0.5 + 0.5 * np.sin(2.1 * t + _RAY_P)
         reach = (0.11 + 0.12 * _RAY_L) * (0.7 + 0.4 * pulse) + 0.26 * loud * _RAY_L * (0.6 + 0.4 * np.sin(5 * t + 3 * _RAY_P))
-        reach = reach * (0.7 + 0.3 * self.life)
+        reach = reach * (0.7 + 0.3 * self.life) * (1 + 0.45 * (1 - self.life) * (0.5 + 0.5 * np.cos(_RAY_A - 0.45 * t)))  # the beam reaches furthest
         ang = _RAY_A + 0.07 * np.sin(0.8 * t + _RAY_P) + 0.04 * t
-        rr = 0.02 + (reach[:, None] - 0.02) * _STEP[None, :]  # (rays, steps)
+        start = 0.02 + 0.045 * (1 - self.life)  # at rest the rays begin outside the glow, so the middle is a soft light and not a white tangle
+        rr = start + np.maximum(reach[:, None] - start, 0.0) * _STEP[None, :]  # (rays, steps)
         fade = (1 - _STEP[None, :]) ** 1.4
-        ray_c = (1 - _STEP[None, :, None] ** 0.8) * HOT[None, None, :] * 0.8 + _STEP[None, :, None] ** 0.8 * (0.65 * PINK + 0.35 * self.color)[None, None, :]
-        splat((0.5 + rr * np.cos(ang)[:, None]).ravel(), (0.5 + rr * np.sin(ang)[:, None]).ravel(), np.broadcast_to(fade * (0.45 + 0.35 * self.life + 0.4 * loud), rr.shape).ravel(), np.broadcast_to(ray_c, rr.shape + (3,)).reshape(-1, 3))
+        hot = HOT * (0.4 + 0.6 * self.life) + self.color * (0.6 * (1 - self.life))  # cyan, not white, at rest
+        ray_c = (1 - _STEP[None, :, None] ** 0.8) * hot[None, None, :] * 0.8 + _STEP[None, :, None] ** 0.8 * (0.65 * PINK + 0.35 * self.color)[None, None, :]
+        rest = 1 - self.life
+        sweep = 0.5 + 0.5 * np.cos(ang - 0.45 * t)  # at rest a slow beam of rays sweeps round, the rest stay faint
+        lit = self.life + rest * (0.02 + 0.1 * sweep ** 1.5)
+        splat((0.5 + rr * np.cos(ang)[:, None]).ravel(), (0.5 + rr * np.sin(ang)[:, None]).ravel(), np.broadcast_to(fade * (0.45 + 0.35 * self.life + 0.4 * loud) * lit[:, None], rr.shape).ravel(), np.broadcast_to(ray_c, rr.shape + (3,)).reshape(-1, 3))
         fr = 0.205 + 0.012 * np.sin(3 * _FR_A + 1.7 * t + _FR_P) + 0.06 * loud * np.sin(7 * _FR_A - 2.3 * t + 2 * _FR_P) ** 2  # the ragged pink edge
         fa = _FR_A + 0.15 * t
         splat(0.5 + fr * np.cos(fa), 0.5 + fr * np.sin(fa), (0.25 + 0.55 * self.life + 0.5 * loud) * (0.5 + 0.5 * np.sin(2 * t + _FR_P) ** 2),
               np.broadcast_to(0.7 * PINK + 0.3 * self.color, (FRINGE, 3)))
-        core = np.exp(-(np.hypot(_X, _Y) / (0.03 + 0.016 * loud)) ** 2) * (0.5 + 0.35 * loud + 0.15 * self.life)
-        light += core[..., None] * (0.5 * HOT + 0.5 * self.color)
+        breath = math.sin(1.1 * t)
+        radius_c = (0.03 + 0.016 * loud) * self.life + (0.055 + 0.012 * breath) * rest  # at rest a soft breathing glow instead of a white pinprick
+        core = np.exp(-(np.hypot(_X, _Y) / radius_c) ** 2) * ((0.5 + 0.35 * loud + 0.15 * self.life) * self.life + (0.2 + 0.07 * breath) * rest)
+        light += core[..., None] * ((0.5 * HOT + 0.5 * self.color) * self.life + (0.18 * HOT + 0.82 * self.color) * rest)
 
         # the rings: dotted circles that fold into the current figure, a light running round each
         ring = _RING_I.astype(np.float32)
-        amp = self.life * (0.02 + 0.05 * loud) + 0.013 * (1 - self.life)
+        amp = self.life * (0.02 + 0.05 * loud) + 0.022 * (1 - self.life)
         wave = (1 - s) * self.a.at(_RING_A, ring, t) + s * self.b.at(_RING_A, ring, t)
         base = np.array(RING_R, np.float32)[_RING_I]
         r = np.minimum(base + amp * wave * (0.6 + 0.12 * ring) + 0.005 * np.sin(1.3 * t + ring), 0.478)
         turn = _RING_A + t * (0.18 + 0.07 * ring) * np.where(_RING_I % 2 == 0, 1, -1)
         run = 0.5 + 0.5 * np.sin(3 * turn - 2.2 * t + ring)
         edge = 1 - 0.45 * ring / RINGS
-        rb = (0.3 + 1.0 * run ** 3) * edge * (1 + 0.6 * loud)
+        sonar = 0.5 + 0.5 * np.sin(1.7 * t - ring * 1.1)  # at rest a ripple runs outward through the rings, like a sonar ping
+        rb = (0.3 + 1.0 * run ** 3) * edge * (1 + 0.6 * loud) * (self.life + rest * (0.12 + 0.45 * sonar ** 2))
         rc = ((1 - ring / RINGS)[:, None] * tint + (ring / RINGS)[:, None] * BLUE) * 0.8 + 0.2 * WHITE * run[:, None] ** 3
         splat(0.5 + r * np.cos(turn), 0.5 + r * np.sin(turn), rb * 1.5, rc)
 
@@ -173,7 +235,7 @@ class Blob:
         for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             soft += 0.35 * np.roll(np.roll(light, dx, 1), dy, 0)
         light = (light + 0.55 * soft / 2.4) * self.glow
-        halo = np.exp(-(np.hypot(*np.mgrid[0:S, 0:S].astype(np.float32).__sub__(S / 2 - 0.5)) / S - 0.2).clip(0) / 0.09) * 0.07 * self.glow
+        halo = _HALO * self.glow
         light += halo[..., None] * (0.5 * self.color + 0.5 * BLUE)
         light = np.minimum(light, 255)
         core = np.clip((0.235 - np.hypot(_X, _Y)) * S * 0.8, 0, 1) * 0.22  # a faint dark-blue body so the points hold together on any wallpaper

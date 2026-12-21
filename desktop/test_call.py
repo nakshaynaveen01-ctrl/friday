@@ -937,6 +937,21 @@ def test_log_keeps_writing_when_rotation_is_blocked_by_another_process():
     print("log rotation safe ok")
 
 
+def test_music_slow_failure_is_not_retried():
+    import music, time as _t
+    calls = []
+    real = _t.time
+    music._spotify_play = lambda w, p: calls.append(1) or music.Said("I pressed Play in Spotify, but it didn't start. Nothing new is playing.")
+    t0 = real()
+    music.time.time = lambda: t0 if len(calls) == 0 else t0 + 20  # the first try "took" 20 s
+    try:
+        out = music.play("Believer", "spotify", "")
+    finally:
+        music.time.time = real
+    assert len(calls) == 1 and "didn't start" in out, (calls, out)
+    print("slow music failure not retried ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

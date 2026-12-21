@@ -870,7 +870,7 @@ class App:
                     self.layer.blank()
         if self.tick_n % 60 == 0:
             self.root.attributes("-topmost", True)
-        self.root.after(24 if s not in ("idle", "off") or self.blob.life > 0.02 or self.captions.shown else 200 if self.hidden else 36, self._tick)
+        self.root.after(24 if s not in ("idle", "off") or self.blob.life > 0.02 or self.captions.shown else 200 if self.hidden else 48, self._tick)  # at rest the motion is slow: about 21 pictures a second is plenty
 
 
 class _JobApp:
