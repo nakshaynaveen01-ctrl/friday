@@ -132,7 +132,13 @@ def _best(found, want, playlist):
     else:
         songs = [e for e in songs if " by " in e["name"]] or songs
     want = re.sub(r"\b(song|songs|playlist|album|the|by)\b", " ", want, flags=re.I)
-    scored = [(_like(want, e["name"][5:]), -i, e) for i, e in enumerate(songs)]
+    def fit(name):
+        """Spotify's buttons are often just the title ("Play Believer") with the artist elsewhere, so a title wholly inside what was said ("Believer Imagine Dragons") counts as a good match."""
+        like = _like(want, name)
+        n, w = _words(name), _words(want)
+        whole = bool(n) and all(any(difflib.SequenceMatcher(None, a, b).ratio() > 0.85 for b in w) for a in n)
+        return max(like, 0.5 + 0.5 * like) if whole else like
+    scored = [(fit(e["name"][5:]), -i, e) for i, e in enumerate(songs)]
     top = max(scored, key=lambda s: (round(s[0], 1), s[1]), default=None)  # equally good: Spotify's own first choice
     return (top[2], top[0]) if top else (None, 0)
 
@@ -196,8 +202,8 @@ def _spotify_do(h, want, playlist):
     def results():
         f = _scan(h)
         box = next((e["value"] for e in f if e["name"] == "What do you want to play?"), "")
-        ready = sum(bool(re.match(r"(Play|Pause) .+ by .+", e["name"])) for e in f) >= 2
-        return f if ready and ([e["name"] for e in f] != before or _words(box) == _words(want)) else None
+        ready = sum(bool(re.match(r"(Play|Pause) .+", e["name"])) for e in f) >= 2  # songs ("… by artist") or, for a genre or mood, playlists
+        return f if ready and _words(box) == _words(want) else None  # only once the search box shows what was asked: the old page's results are not ours
     if _wait(results, 8):
         time.sleep(0.4)  # the rows arrive one after another
     button, score = _best(_scan(h), want, playlist)

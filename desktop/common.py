@@ -4,6 +4,7 @@ import json
 import logging
 import logging.handlers
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,7 +23,24 @@ def plugged_in():
 
 log = logging.getLogger("friday")
 log.setLevel(logging.INFO)
-_h = logging.handlers.RotatingFileHandler(DATA / "desktop.log", maxBytes=500_000, backupCount=1, encoding="utf-8")
+class _Log(logging.handlers.RotatingFileHandler):
+    """The orb's log. Two processes share it (the guard that restarts the orb, and the orb), and Windows refuses to rename a file another process holds open:
+    a failed rotation used to stop all logging once the file reached its size limit. Now the file simply keeps growing for ten minutes and tries again."""
+    retry_at = 0.0
+
+    def shouldRollover(self, record):
+        return time.time() >= self.retry_at and super().shouldRollover(record)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError:
+            self.retry_at = time.time() + 600
+            if self.stream is None:
+                self.stream = self._open()
+
+
+_h = _Log(DATA / "desktop.log", maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)  # delay: the guard does not hold the file open unless it has something to say
 _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 log.addHandler(_h)
 

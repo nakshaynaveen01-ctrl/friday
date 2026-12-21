@@ -905,6 +905,38 @@ def test_phase6_orb_never_dials_without_a_yes_or_a_saved_number():
     print("orb phone confirm ok")
 
 
+def test_spotify_title_only_buttons_match_a_title_plus_artist_request():
+    import music
+    found = [{"name": n, "kind": "button"} for n in ("Play Demons", "Play Believer", "Play Believer - Kaskade Remix")]
+    best, score = music._best(found, "Believer Imagine Dragons", False)
+    assert best["name"] == "Play Believer" and score >= 0.4, (best, score)  # was 0.33: "I couldn't find it"
+    best, score = music._best([{"name": "Play Demons", "kind": "button"}], "Believer Imagine Dragons", False)
+    assert score < 0.4  # an unrelated song is still not played
+    print("spotify title match ok")
+
+
+def test_log_keeps_writing_when_rotation_is_blocked_by_another_process():
+    import logging, tempfile, pathlib, common
+    d = pathlib.Path(tempfile.mkdtemp())
+    path = d / "x.log"
+    path.write_text("x" * 600, "utf-8")
+    holder = open(path, "a")  # another process (the guard) holds the file open: Windows refuses to rename it
+    h = common._Log(path, maxBytes=500, backupCount=1, encoding="utf-8", delay=True)
+    lg = logging.getLogger("friday-test-rotation"); lg.propagate = False; lg.setLevel(logging.INFO); lg.addHandler(h)
+    try:
+        lg.info("still here 1"); lg.info("still here 2")
+        h.flush()
+        assert "still here 2" in path.read_text("utf-8"), "logging stopped when rotation failed"
+        assert h.retry_at > 0  # backs off instead of retrying every line
+    finally:
+        lg.removeHandler(h); h.close(); holder.close()
+    # a handler made with delay does not open (and so does not lock) the file until it logs
+    h2 = common._Log(d / "never.log", maxBytes=500, backupCount=1, encoding="utf-8", delay=True)
+    assert not (d / "never.log").exists()
+    h2.close()
+    print("log rotation safe ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

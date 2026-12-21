@@ -160,3 +160,13 @@ case is still reported to the model as before.
 **Old WhatsApp call code:** left in place on purpose. When real calls are set up on the online copy the orb uses them; until then WhatsApp calling still works. Remove it after a real Plivo call has worked (your OK first).
 
 **Known limits:** no live streaming (there is a short pause before each reply); outgoing calls can't be started by WhatsApp text from your phone yet; the Plivo balance, not a bill, caps spending.
+
+## Spotify search fix (21 Dec 2026)
+
+**Found by the first real Spotify test** (it played a song on the speakers): "play lofi hip hop on spotify" said "I couldn't find it" and played nothing.
+- **Cause:** Spotify's result buttons now are often just the title ("Play Believer"), with no "by artist". Friday scored "Believer Imagine Dragons" against "Believer" at 0.33 (cutoff 0.4), and her "results are ready" wait only counted song rows, so genre searches that return playlists never counted as ready.
+- **Fix (`desktop/music.py`):** a title fully inside what was said now counts as a good match; any Play result counts as ready, but only once the search box shows what was asked. New regression test.
+- **Real result after the fix:** "Playing Believer." in 9.5 s, Spotify audible on the speakers, then "Paused." and silence. The quiet click did not start the song; the second click method did.
+- **Not tested for real:** resume, skip, YouTube, your own playlists. The title-only match can pick another artist's song with the same title, since the artist is not on the button.
+
+**Same day, log bug found while restarting:** after a restart the orb ran but wrote nothing to `desktop.log`. The guard process (which restarts the orb) held the file open, and once the log reached its 500 KB limit Windows refused to rename it, so the orb's own logging silently stopped. Fixed in `desktop/common.py`: the guard no longer opens the log until it has something to say, and a failed rotation now keeps writing and retries ten minutes later. New test; the orb was restarted and logs normally.
