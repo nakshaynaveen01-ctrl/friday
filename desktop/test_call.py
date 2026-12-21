@@ -952,6 +952,42 @@ def test_music_slow_failure_is_not_retried():
     print("slow music failure not retried ok")
 
 
+def test_spotify_picks_the_artist_that_was_asked_for():
+    import music
+    def row(title, artist):
+        return [{"name": "Add to Liked Songs", "kind": "button"}, {"name": "Play " + title, "kind": "button"}, {"name": title, "kind": "link"}, {"name": artist, "kind": "link"}]
+    found = row("Eleanor Rigby", "Cody Fry") + row("Eleanor Rigby - Remastered 2009", "The Beatles") + row("Eleanor Rigby - Karaoke Version", "Party Tyme")
+    best, score = music._best(found, "Eleanor Rigby by the Beatles", False)
+    assert best["name"] == "Play Eleanor Rigby - Remastered 2009" and score >= 0.85, (best["name"], score)  # was Cody Fry's
+    best, _ = music._best(found, "Eleanor Rigby", False)
+    assert best["name"] == "Play Eleanor Rigby", best["name"]  # no artist said: Spotify's own first result
+    best, score = music._best(found[:4] + found[8:], "Eleanor Rigby by the Beatles", False)
+    assert "Karaoke" not in best["name"]  # a karaoke version is not chosen over the real one
+    assert music._base("Eleanor Rigby - Remastered 2009") == "Eleanor Rigby" and music._base("Believer (feat. Lil Wayne)") == "Believer"
+    print("spotify artist match ok")
+
+
+def test_spotify_is_given_back_the_front():
+    import music, threading, time as _t
+    seen = []
+    class U:
+        calls = 0
+        def GetForegroundWindow(self):
+            U.calls += 1
+            return 5 if U.calls < 4 else 7  # Spotify (5) grabs the screen, then Pookie's window (7) is back
+        def IsWindow(self, h): return True
+    old = (music.hands.u32, music.hands._focus, music._spotify)
+    music.hands.u32, music.hands._focus, music._spotify = U(), lambda h: seen.append(h), lambda: 5
+    try:
+        done = threading.Event()
+        th = threading.Thread(target=music._keep_back, args=(7, done, 2)); th.start()
+        _t.sleep(0.8); done.set(); th.join(2)
+    finally:
+        music.hands.u32, music.hands._focus, music._spotify = old
+    assert seen and set(seen) == {7}, seen
+    print("spotify front given back ok")
+
+
 if __name__ == "__main__":
     for t in [v for k, v in sorted(globals().items()) if k.startswith("test_")]:
         t()

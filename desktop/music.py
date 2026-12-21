@@ -4,6 +4,7 @@ Every sentence returned here is the truth about what happened, ready to be said 
 import difflib
 import os
 import re
+import threading
 import time
 import urllib.parse
 import webbrowser
@@ -99,7 +100,7 @@ def _bar(found, word):
 
 def _press(h, find, works, secs=5):
     """Press a button and check it worked. Three ways, from the quietest to a real mouse click."""
-    for way in ("quiet", "page", "mouse"):
+    for way in ("page", "quiet", "mouse"):  # on Spotify the quiet press never started a song in two real runs, so the posted click goes first and saves 3 s
         e = find(_scan(h))
         if not e:  # it turned into Pause: it may just need a moment to load
             return bool(_wait(works, 4))
@@ -124,27 +125,81 @@ def _press(h, find, works, secs=5):
     return False
 
 
+JUNK = re.compile(r"\b(karaoke|cover|tribute|instrumental|8d|slowed|sped up|reverb|lullaby|piano version|made famous)\b", re.I)
+
+
+def _artists(found, i):
+    """The artists listed with the song whose Play button is found[i]: the links right after it (the first is the title itself)."""
+    out, j = [], i + 1
+    while j < len(found) and j < i + 8 and found[j]["kind"] == "link":
+        out.append(found[j]["name"])
+        j += 1
+    return out[1:]
+
+
+def _base(title):
+    """A song's own name: without ' - Remastered 2009', ' - 2022 Mix', '(feat. ...)' and the like."""
+    return re.sub(r"\s+[-\u2013(].*$", "", title).strip() or title
+
+
 def _best(found, want, playlist):
-    """The Play button that belongs to what was asked, and its name."""
-    songs = [e for e in found if e["kind"] == "button" and re.match(r"Play .+", e["name"])]
+    """The Play button that belongs to what was asked, and its score. The artist counts: "Eleanor Rigby by the Beatles" is not Cody Fry's Eleanor Rigby."""
+    songs = [(i, e) for i, e in enumerate(found) if e["kind"] == "button" and re.match(r"Play .+", e["name"])]
     if playlist:
-        songs = [e for e in songs if " by " not in e["name"]] or songs
+        songs = [(i, e) for i, e in songs if " by " not in e["name"]] or songs
     else:
-        songs = [e for e in songs if " by " in e["name"]] or songs
+        songs = [(i, e) for i, e in songs if " by " in e["name"]] or songs
     want = re.sub(r"\b(song|songs|playlist|album|the|by)\b", " ", want, flags=re.I)
+
     def fit(name):
         """Spotify's buttons are often just the title ("Play Believer") with the artist elsewhere, so a title wholly inside what was said ("Believer Imagine Dragons") counts as a good match."""
         like = _like(want, name)
         n, w = _words(name), _words(want)
         whole = bool(n) and all(any(difflib.SequenceMatcher(None, a, b).ratio() > 0.85 for b in w) for a in n)
         return max(like, 0.5 + 0.5 * like) if whole else like
-    scored = [(fit(e["name"][5:]), -i, e) for i, e in enumerate(songs)]
-    top = max(scored, key=lambda s: (round(s[0], 1), s[1]), default=None)  # equally good: Spotify's own first choice
+
+    def artist_part(i):
+        names = _artists(found, i)
+        words = [w for n in names for w in _words(n) if w not in ("the", "and", "feat", "ft")]
+        if not words:
+            return None
+        w = _words(want)
+        return sum(any(difflib.SequenceMatcher(None, a, b).ratio() > 0.85 for b in w) for a in words) / len(words)
+
+    scored = []
+    for k, (i, e) in enumerate(songs):
+        name = e["name"][5:]
+        title = fit(_base(name)) if not playlist else fit(name)
+        art = None if playlist else artist_part(i)
+        score = title if art is None else 0.6 * title + 0.4 * art  # when the artist is listed it decides between songs with the same name
+        if not playlist and JUNK.search(name + " " + " ".join(_artists(found, i))) and not JUNK.search(want):
+            score -= 0.3  # a karaoke or tribute version is not what was asked
+        scored.append((score, -k, e))
+    top = max(scored, key=lambda x: (round(x[0], 1), x[1]), default=None)  # equally good: Spotify's own first choice
     return (top[2], top[0]) if top else (None, 0)
+
+
+def _keep_back(front, done, secs=25):
+    """Spotify pulls itself to the front when it is sent a search or starts a song. While Friday works on it, give the screen straight back to what Pookie was in
+    (about a fifth of a second of flicker, not a window on top for ten seconds). Stops if Pookie goes somewhere else, or when the work is done."""
+    spotify = _spotify()
+    end = time.time() + secs
+    while not done.is_set() and time.time() < end:
+        spotify = spotify or _spotify()
+        now = hands.u32.GetForegroundWindow()
+        if now == spotify and spotify and hands.u32.IsWindow(front):
+            hands._focus(front)
+            log.info("music: Spotify took the screen, gave it back")
+        elif now not in (front, spotify, 0) and time.time() > end - secs + 2:
+            return  # Pookie moved to another window: leave them there
+        time.sleep(0.15)
 
 
 def _spotify_play(want, playlist):
     front, h = hands.u32.GetForegroundWindow(), _spotify()
+    done = threading.Event()
+    if front and front != h:
+        threading.Thread(target=_keep_back, args=(front, done), daemon=True).start()
     if not h:
         if not hands.find_app("Spotify", exact=True):
             return None
@@ -160,6 +215,7 @@ def _spotify_play(want, playlist):
     try:
         return _spotify_do(h, want, playlist)
     finally:
+        done.set()
         if small:
             hands.u32.ShowWindow(h, 7)
         if front and front != h and hands.u32.GetForegroundWindow() == h:
@@ -196,16 +252,25 @@ def _spotify_do(h, want, playlist):
                 return Said(f"Playing your {name} playlist. First up, {_nice(_now(h))}.")
             return _no_sound(h)
 
-    before = [e["name"] for e in _scan(h)]
+    first = _scan(h)
+    plays = lambda f: [e["name"] for e in f if re.match(r"(Play|Pause) .+", e["name"])]  # noqa: E731
+    before = plays(first)
+    was_box = next((e["value"] for e in first if e["name"] == "What do you want to play?"), "")
+    same_search = _words(was_box) == _words(want)  # the page already shows this very search
     os.startfile("spotify:search:" + urllib.parse.quote(want))
+    seen = []
 
     def results():
         f = _scan(h)
         box = next((e["value"] for e in f if e["name"] == "What do you want to play?"), "")
-        ready = sum(bool(re.match(r"(Play|Pause) .+", e["name"])) for e in f) >= 2  # songs ("… by artist") or, for a genre or mood, playlists
-        return f if ready and _words(box) == _words(want) else None  # only once the search box shows what was asked: the old page's results are not ours
-    if _wait(results, 8):
-        time.sleep(0.4)  # the rows arrive one after another
+        now = plays(f)
+        # the search box changes at once but the rows arrive a moment later: wait until the rows are new (and have stopped changing), or were already the right ones
+        fresh = now != before or same_search
+        steady = bool(seen) and seen[-1] == now
+        seen.append(now)
+        return f if len(now) >= 2 and _words(box) == _words(want) and fresh and steady else None
+    if _wait(results, 9):
+        time.sleep(0.2)
     button, score = _best(_scan(h), want, playlist)
     if not button or score < 0.4:
         return Said(f"I couldn't find {want} on Spotify, so nothing new is playing.")
