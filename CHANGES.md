@@ -170,3 +170,8 @@ case is still reported to the model as before.
 - **Not tested for real:** resume, skip, YouTube, your own playlists. The title-only match can pick another artist's song with the same title, since the artist is not on the button.
 
 **Same day, log bug found while restarting:** after a restart the orb ran but wrote nothing to `desktop.log`. The guard process (which restarts the orb) held the file open, and once the log reached its 500 KB limit Windows refused to rename it, so the orb's own logging silently stopped. Fixed in `desktop/common.py`: the guard no longer opens the log until it has something to say, and a failed rotation now keeps writing and retries ten minutes later. New test; the orb was restarted and logs normally.
+
+## New orb look (21 Dec 2026)
+
+Redrawn from two reference pictures (`desktop/blob.py`). A turning sphere of ~520 points; a hot white-blue core with 130 rays that lengthen with the voice; a ragged pink edge; six dotted rings that fold into a new random figure (the pitch of the voice sets how many lobes) at every voice onset and every ~6.5 s at rest; two arcs turning against each other. Calm cyan at rest, magenta while speaking. The orb window grew from 92 to 120 px (about 15 ms per frame).
+**Not tested:** with a real voice, and how the live-words bar and jobs badge sit around the bigger orb. Tone-down knobs: core brightness and ray length in `Blob.step`.
