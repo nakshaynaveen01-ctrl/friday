@@ -177,6 +177,21 @@ def adopt(jump=False):
         _task["title"], _task["mouse"] = _plain(_task["hwnd"]), _mouse()
 
 
+def switch_to(title, exe_part=""):
+    """The task moves to the open window with this exact title (and app), brought to the front. False if there is none."""
+    for hwnd, t, exe in windows():
+        if t == title and exe_part.lower() in str(exe).lower():
+            _focus(hwnd)
+            u32.BringWindowToTop(wintypes.HWND(hwnd))  # forward even when another app's window sits on top of it
+            u32.SetWindowPos(wintypes.HWND(hwnd), wintypes.HWND(0), 0, 0, 0, 0, 0x0043)
+            time.sleep(0.3)
+            if _task:
+                _task["hwnd"] = hwnd
+                _task["title"], _task["mouse"] = _plain(hwnd), _mouse()
+            return True
+    return False
+
+
 def fullscreen():
     """A video or game fills the screen."""
     h = u32.GetForegroundWindow()
@@ -618,7 +633,8 @@ def _element(i, quiet=False):
         while c and len(names) < 6:
             names.append((c.Name or "").strip().replace("\n", " "))
             c = c.GetParentControl()
-        if e["name"] and e["name"] not in names:
+        inside = [n for n in names[:-2] if n]  # (the window and desktop at the end say nothing about the spot)
+        if e["name"] and inside and e["name"] not in names:  # an app whose inner parts aren't reported at the pointer (WhatsApp) can't be checked here; _owns still guards the click
             raise ValueError(f'"{e["name"][:50]}" isn\'t under the pointer any more, so I didn\'t click. Call see again.')
     return e
 
@@ -738,6 +754,51 @@ def type_named(text, box="", yes=False):
     return type_text(text, hits[0])
 
 
+def type_in_edit(text, pick, clear=True, keys=True):
+    """Type into the one text box that pick(element) accepts. For apps whose boxes are told apart by more than their name (a search box's name goes blank once it has text)."""
+    global _elements
+    _hands_off(mouse=False)
+    hwnd = target()
+    _guard(hwnd)
+    with _com():
+        found = _scan(hwnd)
+    hits = [i for i, e in enumerate(found) if e["kind"] == "edit" and not ADDRESS_BAR.search(e["name"]) and pick(e)]
+    if len(hits) != 1:
+        raise Unsure("text box")
+    _elements = found
+    return type_text(text, hits[0], clear=clear, quiet=not keys)
+
+
+def press_where(choose, yes=False, how="auto"):
+    """Press the one element that choose(found) points at (it returns an index into the scanned list, or None). For rows whose name carries more than the name
+    (a chat row also has a time and the last message). how: "auto" (the quiet way first), "post" (a click sent to the window) or "mouse" (the real mouse,
+    only while Pookie is not using it)."""
+    global _elements
+    _hands_off(mouse=False)
+    hwnd = target()
+    _guard(hwnd)
+    with _com():
+        found = _scan(hwnd)
+    i = choose(found)
+    if i is None:
+        raise Unsure("that one")
+    _elements = found
+    if how == "auto":
+        return click(i, yes=yes)
+    e = _element(i, quiet=True)
+    _judge(e["name"], yes, e["kind"])
+    if how == "post":
+        _post(e["hwnd"], e["x"], e["y"])
+        return f'Clicked "{e["name"][:60]}".'
+    e = _element(i, quiet=True)  # a row's name is longer than what sits under the pointer (its inner part), so the check is on the start of the name
+    _hands_off(mouse=True)
+    if not _focus(e["hwnd"]):
+        raise ValueError("Windows wouldn't bring that window to the front.")
+    # WhatsApp's XAML rows are not reported under the pointer at all: the real check is that the spot belongs to this window (in _press_mouse) and that the right chat then opened
+    _press_mouse(e["x"], e["y"], e["hwnd"])
+    return f'Clicked "{e["name"][:60]}".'
+
+
 def click_at(x, y, what, yes=False):
     """For things with no readable label: x and y are 0-1000 across the last picture."""
     _hands_off(mouse=False)
@@ -792,7 +853,7 @@ def _only_edit(hwnd):
     return found.index(edits[0])
 
 
-def type_text(text, element=None, clear=False):
+def type_text(text, element=None, clear=False, quiet=True):
     text = str(text)[:3000]
     if _task:
         _task["typed"] = text
@@ -804,12 +865,14 @@ def type_text(text, element=None, clear=False):
             raise Blocked("I don't type passwords, codes or card numbers. Please type that one yourself.")
         if ADDRESS_BAR.search(e["name"]):
             raise ValueError("Use open_url or search_web instead of typing in the address bar.")
-        if (clear or not e["value"]) and "\n" not in text and _quiet(e, text):
+        if quiet and (clear or not e["value"]) and "\n" not in text and _quiet(e, text):
             return "Typed it."
         e = _element(element)
         _press_mouse(e["x"], e["y"], e["hwnd"])
         _wait_edit_focus()
+        clicked = True
     else:
+        clicked = False
         _hands_off()
     hwnd = target()
     _guard(hwnd)
@@ -824,11 +887,11 @@ def type_text(text, element=None, clear=False):
             raise ValueError("Use open_url or search_web instead of typing in the address bar.")
         kind = f.ControlTypeName if f else ""
         in_browser = _proc(hwnd)[1] in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe")
-        if kind not in ("EditControl", "ComboBoxControl") and not (kind == "DocumentControl" and not in_browser):
+        if not clicked and kind not in ("EditControl", "ComboBoxControl") and not (kind == "DocumentControl" and not in_browser):
             # otherwise letters act as shortcuts (e archives a mail) and a space presses a button: so find the box instead of typing blind
             pick = _only_edit(hwnd)
             if pick is not None:
-                return type_text(text, element=pick, clear=clear)
+                return type_text(text, element=pick, clear=clear, quiet=quiet)
             raise ValueError("No text box is selected, and there is more than one (or none). Call see, then give the number of the edit element.")
     if clear:
         _combo("ctrl+a")

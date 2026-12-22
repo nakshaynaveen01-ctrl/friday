@@ -232,7 +232,8 @@ def _spotify_do(h, want, playlist):
             return Said(f"Playing {_nice(_now(h))}.")
         return _no_sound(h)
 
-    if on() and not playlist and _like(want, _now(h)) >= 0.85:
+    playing_title = _now(h).split(" - ", 1)[-1]
+    if on() and not playlist and _like(want, _now(h)) >= 0.85 and _like(playing_title, want) >= 0.85:  # both ways: "Stick Season" is not "Stick Season (Her Version)" by someone else
         return Said(f"{_nice(_now(h))} is already playing.")
     was, name = _now(h), ""
 
@@ -258,7 +259,7 @@ def _spotify_do(h, want, playlist):
     was_box = next((e["value"] for e in first if e["name"] == "What do you want to play?"), "")
     same_search = _words(was_box) == _words(want)  # the page already shows this very search
     os.startfile("spotify:search:" + urllib.parse.quote(want))
-    seen = []
+    seen, began_wait = [], time.time()
 
     def results():
         f = _scan(h)
@@ -268,18 +269,70 @@ def _spotify_do(h, want, playlist):
         fresh = now != before or same_search
         steady = bool(seen) and seen[-1] == now
         seen.append(now)
-        return f if len(now) >= 2 and _words(box) == _words(want) and fresh and steady else None
+        box_ok = _words(urllib.parse.unquote_plus(box)) == _words(want) or time.time() - began_wait > 4  # (after 4 s the rows alone are enough: the box can show the words differently)
+        return f if len(now) >= 2 and box_ok and fresh and steady else None
     if _wait(results, 9):
         time.sleep(0.2)
-    button, score = _best(_scan(h), want, playlist)
+    found = _scan(h)
+    card = None if playlist else _card(found)
+    end_card = time.time() + 2.5
+    while not card and not playlist and time.time() < end_card:  # the rows are drawn first and the Top result card a moment later
+        time.sleep(0.25)
+        found = _scan(h)
+        card = _card(found)
+    if card:  # Spotify's own "Top result" card: that is the one to play
+        return _play_card(h, card, on, was)
+    button, score = _best(found, want, playlist)
+    guess = False
     if not button or score < 0.4:
-        return Said(f"I couldn't find {want} on Spotify, so nothing new is playing.")
+        # not sure which one is meant: Spotify's own search is fuzzy and its first result is usually the song, so play that and say so
+        button, guess = _top(found), True
+        if not button or not (now_rows := plays(found)) or (now_rows == before and not same_search):
+            return Said(f"I couldn't find {want} on Spotify, so nothing new is playing.")
     name = button["name"][5:]
     title = name.rsplit(" by ", 1)[0]
     right = (lambda: on() and _now(h) != was) if playlist else (lambda: on() and (_like(title, _now(h)) >= 0.6 or re.match(r"advertisement", _now(h), re.I)))
     if _press(h, lambda f: next((e for e in f if e["name"] == button["name"]), None), right):
+        if guess:
+            return Said(f"I wasn't sure which one you meant, so I played Spotify's top result: {name}.")
         return Said(f"There's an ad first, then {name}." if re.match(r"advertisement", _now(h), re.I) else f"Playing {name}.")
     return _no_sound(h)
+
+
+CARD = re.compile(r"(Song|Album|Playlist|Artist|Podcast|Episode|Profile|Single|EP|Show)\b\s*(?:\u2022\s*(.*))?$")
+
+
+def _card(found):
+    """Spotify's "Top result" card at the top of a search: {button, title, kind, by}. Its big green button is named just "Play" (no song name), which is why it was never seen
+    before: the rows below it are named "Play <song>". The card sits right after the filter chips (All, Songs, Albums ... Genres & Moods)."""
+    chips = [i for i, e in enumerate(found) if e["name"] in ("Genres & Moods", "Audiobooks", "Profiles", "Podcasts & Shows")]
+    start = max(chips, default=-1)
+    for i in range(start + 1, min(start + 16, len(found))):
+        e = found[i]
+        m = CARD.match(e["name"]) if e["kind"] == "dataitem" else None
+        if not m:
+            continue
+        btn = next((x for x in found[i:i + 10] if x["kind"] == "button" and x["name"] in ("Play", "Pause")), None)
+        title = next((found[j]["name"] for j in range(i - 1, max(i - 6, start), -1) if found[j]["kind"] == "link"), "")
+        return {"button": btn, "title": title, "kind": m[1], "by": (m[2] or "").strip()} if btn and title else None
+    return None
+
+
+def _play_card(h, card, on, was):
+    title, kind, by = card["title"], card["kind"], card["by"]
+    label = f"{title} by {by}" if kind == "Song" and by else title
+    if card["button"]["name"] == "Pause" and on():
+        return Said(f"{label} is already playing.")
+    right = (lambda: on() and _like(title, _now(h)) >= 0.6) if kind == "Song" else (lambda: on() and _now(h) != was)
+    find = lambda f: (lambda c: c["button"] if c and c["button"]["name"] == "Play" else None)(_card(f))  # noqa: E731
+    if _press(h, find, right):
+        return Said(f"Playing {label}.")
+    return _no_sound(h)
+
+
+def _top(found):
+    """Spotify's first result on a search page: the first Play button that belongs to a result row."""
+    return next((e for e in found if e["kind"] == "button" and re.match(r"Play .+", e["name"])), None)
 
 
 def _no_sound(h):
@@ -323,6 +376,21 @@ def _youtube_play(want):
 
 
 # ---- what Friday calls ----
+COULDNT = re.compile(r"^I couldn't find", re.I)  # only "not found": a song that was found but would not start is not sent to YouTube
+LAST = None  # set below: the private note of the last request
+
+
+def _note(what, where, said, want, out, took):
+    """Keep the last request and what happened in a small private file on this laptop (overwritten each time), so a failure can be understood afterwards."""
+    try:
+        import json
+        from common import DATA
+        (DATA / "music-last.json").write_text(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "what": what, "where": where, "said": said[:200], "searched_for": want,
+                                                          "result": str(out)[:240], "seconds": round(took, 1)}), "utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def play(what="", where="", said=""):
     began = time.time()
     both = f"{what} {where} {said}".lower()
@@ -333,7 +401,13 @@ def play(what="", where="", said=""):
         return resume()
     out = _spotify_play(want, bool(re.search(r"\bplaylist\b", both)))
     out = out or (_youtube_play(want) if want else Said("What should I play?"))
-    return _once_more(out, want, both, began)
+    out = _once_more(out, want, both, began)
+    if want and COULDNT.search(out) and not re.search(r"spotify", said, re.I):  # not on Spotify, and Pookie did not insist on it: just play it
+        yt = _youtube_play(want)
+        if yt and not COULDNT.search(yt) and not re.search(r"^I couldn't|can't hear it yet", yt):
+            out = Said("It wasn't on Spotify, so I put it on YouTube. " + yt)
+    _note(what, where, said, want, out, time.time() - began)
+    return out
 
 
 NOT_PLAYING = re.compile(r"didn't start|no sound is coming|can't hear it yet|didn't open", re.I)

@@ -27,6 +27,7 @@ from web import Web
 REPLAY = {"click": ("name",), "open_app": ("name",), "open_url": ("url",), "press_keys": ("keys", "times"), "scroll": ("direction", "amount"),
           "switch_window": ("name",), "search_web": ("query", "site")}
 # Phoning is offered to the model only when Pookie's own words ask for a call to somebody; otherwise it kept picking it and asking "call who?" questions that swallowed real commands.
+SENDING = re.compile(r"\b(send|write|drop|shoot|text|message|msg|whatsapp|tell)\b", re.I)
 CALLING = re.compile(r"\b(call|phone|ring|dial)\b(?!\s+(me|it|that|this|back|off|stop|mode|about|for|is|was|from|the (police|bank)|my (phone|mom|mum|dad))\b)\s+\w+", re.I)
 SLIM = None  # built after TOOLS exists
 HANDS = {"click": hands.click, "click_at": hands.click_at, "type_text": hands.type_text, "press_keys": hands.press_keys,
@@ -94,6 +95,8 @@ TOOLS = [
           "or asks you to tell Claude something. Say exactly what should change and why.", ["note"], note="string"),
     _tool("copy_text", "Put a finished draft or a prompt on the clipboard so Pookie can paste it.", ["text"], text="string"),
     _tool("switch_window", "Bring an open window to the front by part of its title.", ["name"], name="string", done=DONE),
+    _tool("send_whatsapp", "Send a WhatsApp message for Pookie, only when Pookie asked out loud to send or write one. name: the contact (right spelling). message: exactly what Pookie wants to say, in their words. "
+          "Pookie is asked to say yes first; never use click or type_text to send a message.", ["name", "message"], name="string", message="string"),
     _tool("call_whatsapp", "Phone someone and talk to them for Pookie (a real phone call when that is set up, otherwise WhatsApp), only when Pookie asked out loud to call them. name: the contact (the right spelling, not a mishearing). purpose: what the call is for, in a few words. "
           "Pookie is asked to say yes first.", ["name", "purpose"], name="string", purpose="string"),
 ]
@@ -120,7 +123,7 @@ PROMPT = """You are Friday, Pookie's voice assistant, running on their Windows P
 - Opening an app is not doing the task. If they asked for something inside it, press the buttons there too, until you can see the result. Never say you are doing something: do it first, then say what you saw.
 - After clicking, typing or opening something, the new screen comes back to you. Check it really worked before saying so. Never claim something you can't see.
 - Every task: be sure of the exact person, app, file or time, and ask only if it's truly unclear. Do every part, not just the first. Then one line with the proof you saw ("Done: ..."), and if a part failed, which one and why.
-- To phone someone use call_whatsapp. Pookie says yes first, you introduce yourself as their AI assistant, and you never say or take payment details, codes or passwords on a call.
+- To send a WhatsApp message use send_whatsapp (Pookie says yes first). To phone someone use call_whatsapp. Pookie says yes first, you introduce yourself as their AI assistant, and you never say or take payment details, codes or passwords on a call.
 - Plan the whole task in your first reply and send every step you can predict at once (like clicking 4, 8, =, or clicking a box then typing, or opening an app and then pressing the item you can name). Every extra round trip costs seconds, so only stop to look when the next step depends on what appears. Element numbers stay the same within one go.
 - Any piece of work that isn't a direct action on the screen right now (finding, collecting, comparing, checking many things, organising files, filling in, researching, preparing) goes to start_job straight away, so they can keep talking to you and no window is pulled forward. Do not open or switch to a window for it. Only direct things (open this, click that, play, type here) you do yourself, in front of them.
 - Work in the background: look things up in your invisible browser and tell them the answer. Don't open windows on their screen unless they asked to open, see, watch or play something.
@@ -856,7 +859,7 @@ class Agent:
         kind = brain.classify(text)
         if kind is None and small:
             kind = self._classify_small(text)
-        return brain.pick_tools(kind if kind in brain.GROUPS else None, TOOLS, allow_call=bool(CALLING.search(text)))
+        return brain.pick_tools(kind if kind in brain.GROUPS else None, TOOLS, allow_call=bool(CALLING.search(text)), allow_send=bool(SENDING.search(text)))
 
     def _classify_small(self, text):
         """One quick word from a small model for the requests the keywords can't sort. None if it is slow or unsure (then every tool is offered)."""
@@ -1117,6 +1120,12 @@ class Agent:
 
     def _do(self, name, args, said, last=True, finish=False):
         self.app.step(self._label(name, args))
+        if name == "send_whatsapp":
+            if self.job or not SENDING.search(said):  # only Pookie's own words can start a message, never a page or a background job
+                return "Not allowed: messages only go out when Pookie asks for one out loud.", None
+            who = re.sub(r"[^\w .'-]", "", str(args.get("name", ""))).strip()[:40]
+            text = " ".join(str(args.get("message", "")).split())[:600]
+            return (self.app.start_message(who, text) if who and text else "That failed: I need a name and the message."), None
         if name == "call_whatsapp":
             if self.job or not re.search(r"\b(call|ring|phone|dial)\b", said, re.I):  # only Pookie's own words can start a call, never a page or a background job
                 return "Not allowed: calls only start when Pookie asks for one out loud.", None

@@ -55,6 +55,7 @@ from jobs import START, Jobs  # noqa: E402
 from livebar import LiveBar  # noqa: E402
 import jobspanel  # noqa: E402
 import phone as phonebook  # noqa: E402
+import wasend  # noqa: E402
 from stoprules import log_stop, needs_restart  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
@@ -194,6 +195,9 @@ class App:
                     time.sleep(0.05)
                 self.heard(text, woke, sure)
             threading.Thread(target=again, daemon=True).start()
+        elif not self.in_call and not self.pending and (to_send := wasend.parse(text)):  # "send Reyaansh a message saying ...": done by a ready-made routine, no model
+            self.mouth.stop()
+            threading.Thread(target=self._send_message, args=to_send, daemon=True).start()
         elif not self.in_call and (told := phonebook.parse_save(text)):  # "Reyaansh's number is 98765 43210"
             self.mouth.stop()
             threading.Thread(target=self._save_number, args=told, daemon=True).start()
@@ -266,6 +270,34 @@ class App:
             return "Checking the number with Pookie. Say nothing more."
         threading.Thread(target=self._call, args=(name, purpose), daemon=True).start()
         return "Asking Pookie to confirm the call. Say nothing more."
+
+    def start_message(self, name, message):
+        """The model asked to send a WhatsApp message (for a request the plain parser did not understand). Same careful routine."""
+        if self.in_call:
+            return "I'm on a call, so I didn't send it."
+        threading.Thread(target=self._send_message, args=(name, message), daemon=True).start()
+        return "Asking Pookie to confirm the message. Say nothing more."
+
+    def _send_message(self, name, message):
+        """Read the message back, send it only after Pookie's spoken yes, and say what really happened."""
+        import listen
+        import whatsapp
+        while self.agent.busy or self.mouth.speaking:
+            time.sleep(0.2)
+        name = listen.fix_people(f"message {name}").removeprefix("message ").strip() or name  # her contacts' spelling
+        if hands.CODE.search(message) or hands.SECRET_FIELD.search(message):
+            self.mouth.say("I don't send codes, passwords or card details in messages. That one is yours to send.")
+            return
+        if not self.confirm(f"Send this to {name} on WhatsApp: {message}. Say yes to send."):
+            self.mouth.say("Okay, I didn't send it.")
+            return
+        try:
+            result = whatsapp.WhatsApp(self.confirm).send(name, message)
+        except Exception as e:  # noqa: BLE001
+            log.info("whatsapp send failed at stage %s: %s", "?", type(e).__name__)
+            result = str(e)[:160] if isinstance(e, (ValueError, hands.Unsure, hands.Blocked)) else "I couldn't send it. WhatsApp didn't answer the way I expected."
+        log.info("whatsapp message: %s", "sent" if result.startswith("Sent") else "not confirmed")
+        self.mouth.say(result)
 
     def _save_number(self, name, number):
         while self.agent.busy or self.mouth.speaking:

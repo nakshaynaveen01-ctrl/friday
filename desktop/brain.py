@@ -51,7 +51,7 @@ QUESTION = re.compile(r"^\W*(what|who|when|where|why|how|is|are|can you tell|do 
 ALWAYS = {"see", "ask_friday", "start_job", "learn", "tell_claude", "copy_text"}
 GROUPS = {
     "music": ALWAYS | {"play", "press_keys", "open_app", "switch_window", "click"},
-    "messaging": ALWAYS | {"open_app", "click", "type_text", "press_keys", "switch_window", "call_whatsapp", "show_page", "look"},
+    "messaging": ALWAYS | {"open_app", "click", "type_text", "press_keys", "switch_window", "call_whatsapp", "send_whatsapp", "show_page", "look"},
     "files": ALWAYS | {"files", "open_app", "click", "type_text", "press_keys", "switch_window"},
     "accounts": ALWAYS | {"open_app", "open_url", "search_web"},
     "pc": ALWAYS | {"open_app", "open_url", "search_web", "look", "click", "click_at", "type_text", "press_keys", "scroll", "switch_window", "show_page", "play", "files"},
@@ -72,14 +72,16 @@ def classify(text):
     return None
 
 
-def pick_tools(kind, tools, allow_call=False):
-    """Only the tools this kind of request needs (all of them when the kind is unknown). tools: the full TOOLS list."""
+def pick_tools(kind, tools, allow_call=False, allow_send=False):
+    """Only the tools this kind of request needs (all of them when the kind is unknown). tools: the full TOOLS list.
+    Calling and sending are offered only when Pookie's own words ask for them."""
     names = GROUPS.get(kind)
     out = [t for t in tools if names is None or t["function"]["name"] in names]
-    if allow_call and names is not None and not any(t["function"]["name"] == "call_whatsapp" for t in out):
-        out += [t for t in tools if t["function"]["name"] == "call_whatsapp"]
-    if not allow_call:
-        out = [t for t in out if t["function"]["name"] != "call_whatsapp"]
+    for gated, ok in (("call_whatsapp", allow_call), ("send_whatsapp", allow_send)):
+        if ok and names is not None and not any(t["function"]["name"] == gated for t in out):
+            out += [t for t in tools if t["function"]["name"] == gated]
+        if not ok:
+            out = [t for t in out if t["function"]["name"] != gated]
     return out
 
 

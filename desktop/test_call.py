@@ -471,7 +471,7 @@ def test_phase2_only_the_tools_for_the_kind_of_request_are_sent():
     names = lambda text: {t["function"]["name"] for t in brain.pick_tools(brain.classify(text), agent.TOOLS)}  # noqa: E731
     assert "play" in names("play lofi") and "call_whatsapp" not in names("play lofi") and len(names("play lofi")) < full * 0.6
     assert "call_whatsapp" in {t["function"]["name"] for t in brain.pick_tools("messaging", agent.TOOLS, allow_call=True)}
-    assert len(brain.pick_tools(None, agent.TOOLS)) == full - 1  # unknown kind: everything except the call tool
+    assert len(brain.pick_tools(None, agent.TOOLS)) == full - 2  # unknown kind: everything except the call and send tools
     print("tool routing ok")
 
 
@@ -595,17 +595,55 @@ def test_phase3_failures_are_logged_with_a_short_reason():
     print("failure reasons ok")
 
 
-def test_whatsapp_driver_gate():
+
+class FakeWhatsAppHands:
+    """A stand-in for hands that behaves like the real WhatsApp window: results rows appear after typing in the search box, the chat opens only when its row is pressed."""
     class NeedsYes(Exception): pass
     class Unsure(Exception): pass
-    log = []
 
-    def click_named(name, nth=0, yes=False):
-        log.append(("click", name, yes))
-        if name == "Voice call" and not yes:
-            raise NeedsYes("Call Reyaansh on WhatsApp?")
-    h = types.SimpleNamespace(NeedsYes=NeedsYes, Unsure=Unsure, open_app=lambda n: log.append(("open", n)), adopt=lambda *a: None, settle=lambda *a: None,
-                              press_keys=lambda k: log.append(("keys", k)), type_named=lambda t, b="": log.append(("type", t, b)), click_named=click_named)
+    def __init__(self, chat="Reyaansh", rows_ok=True, opens=True):
+        self.log, self.state, self.chat, self.sent, self.rows_ok, self.opens, self.draft = [], "list", chat, [], rows_ok, opens, ""
+
+    def open_app(self, n): self.log.append(("open", n))
+    def adopt(self, *a): pass
+    def settle(self, *a): pass
+    def switch_to(self, title, exe=""): self.log.append(("switch", title)); return True
+    def windows(self): return [(1, "WhatsApp", "whatsapp.root.exe")]
+    def _scan(self, hwnd):
+        out = [{"kind": "button", "name": "All"}, {"kind": "edit", "name": "", "value": self.query if self.state != "list" else ""}] if hasattr(self, "query") else [{"kind": "edit", "name": "", "value": ""}]
+        if self.state == "found" and self.rows_ok:
+            out += [{"kind": "dataitem", "name": "Chats"}] + [{"kind": "dataitem", "name": f"{self.chat} 8:21 pm hello there"}] * 2
+        if self.state == "chat":
+            out += [{"kind": "edit", "name": f"Type a message to {self.chat}", "value": self.draft}]
+            out += [{"kind": "button", "name": m + " 8:22 pm Delivered"} for m in self.sent]
+        return out
+    def type_in_edit(self, text, pick, clear=True, keys=True):
+        edits = [e for e in self._scan(1) if e["kind"] == "edit" and pick(e)]
+        assert len(edits) == 1, edits
+        self.log.append(("type", text, edits[0]["name"]))
+        if edits[0]["name"].lower().startswith("type a message"):
+            self.draft = text
+        else:
+            self.query, self.state = text, "found"
+        return "Typed it."
+    def press_where(self, choose, yes=False, how="auto"):
+        i = choose(self._scan(1))
+        if i is None:
+            raise self.Unsure("that one")
+        self.log.append(("press", how))
+        if self.opens or how == "mouse":
+            self.state = "chat"
+    def click_named(self, name, nth=0, yes=False):
+        self.log.append(("click", name, yes))
+        if name == "Send":
+            if not yes: raise self.NeedsYes("send?")
+            self.sent.append(self.draft); self.draft = ""
+        elif name == "Voice call" and not yes:
+            raise self.NeedsYes("Call Reyaansh on WhatsApp?")
+    def press_keys(self, k, times=1, yes=False): self.log.append(("keys", k, yes))
+
+def test_whatsapp_driver_gate():
+    h = FakeWhatsAppHands()
     asked = []
     w = whatsapp.WhatsApp(lambda q: asked.append(q) or False, h=h, pause=lambda s: None)
     try:
@@ -613,11 +651,11 @@ def test_whatsapp_driver_gate():
         raise SystemExit("should have stopped without her yes")
     except ValueError as e:
         assert "didn't call" in str(e)
-    assert ("click", "Voice call", True) not in log, log
-    log.clear()
-    w2 = whatsapp.WhatsApp(lambda q: True, h=h, pause=lambda s: None)
+    assert ("click", "Voice call", True) not in h.log, h.log
+    h2 = FakeWhatsAppHands()
+    w2 = whatsapp.WhatsApp(lambda q: True, h=h2, pause=lambda s: None)
     w2.dial("Reyaansh")
-    assert ("click", "Voice call", True) in log, log
+    assert ("click", "Voice call", True) in h2.log, h2.log
     print("whatsapp gate ok")
 
 
@@ -986,6 +1024,125 @@ def test_spotify_is_given_back_the_front():
         music.hands.u32, music.hands._focus, music._spotify = old
     assert seen and set(seen) == {7}, seen
     print("spotify front given back ok")
+
+
+def test_music_not_found_falls_back_to_youtube_unless_spotify_was_named():
+    import music, tempfile, pathlib
+    import common
+    common.DATA = pathlib.Path(tempfile.mkdtemp())  # the private note goes here, not into the real folder
+    asked = []
+    music._spotify_play = lambda w, p: music.Said(f"I couldn't find {w} on Spotify, so nothing new is playing.")
+    music._youtube_play = lambda w: asked.append(w) or music.Said("Playing Naane Varuvean.")
+    out = music.play("Naane Varuvean", "", "play naane varuvean")
+    assert asked == ["Naane Varuvean"] and out.startswith("It wasn't on Spotify") and "Playing Naane Varuvean" in out, (asked, out)
+    asked.clear()
+    out = music.play("Naane Varuvean", "spotify", "play naane varuvean on spotify")
+    assert not asked and out.startswith("I couldn't find"), (asked, out)  # she was told Spotify: no switch
+    import json
+    note = json.loads((common.DATA / "music-last.json").read_text("utf-8"))
+    assert note["searched_for"] == "Naane Varuvean" and note["result"].startswith("I couldn't find")
+    # a song that was found but would not start is not sent to YouTube
+    asked.clear()
+    music._spotify_play = lambda w, p: music.Said("I pressed Play in Spotify, but it didn't start. Nothing new is playing.")
+    music.play("Believer", "", "play believer")
+    assert not asked or len(asked) == 0
+    print("music youtube fallback ok")
+
+
+def test_music_top_result_is_the_first_real_play_button():
+    import music
+    found = [{"name": "Play", "kind": "button"}, {"name": "Home", "kind": "button"}, {"name": "Play Naane Varuvean", "kind": "button"}, {"name": "Play Other", "kind": "button"}]
+    assert music._top(found)["name"] == "Play Naane Varuvean"  # not the player bar's own "Play"
+    assert music._top([{"name": "Play", "kind": "button"}]) is None
+    print("music top result ok")
+
+
+def test_spotify_plays_the_top_result_card():
+    import music
+    def e(kind, name): return {"kind": kind, "name": name}
+    bar = [e("button", "Previous"), e("button", "Play"), e("button", "Next")]  # the player bar's own Play is not the card's
+    chips = [e("item", "Audiobooks"), e("link", "Audiobooks"), e("item", "Genres & Moods"), e("link", "Genres & Moods")]
+    card = [e("dataitem", "Stick Season"), e("link", "Stick Season"), e("dataitem", "Song \u2022 Noah Kahan"), e("link", "Noah Kahan"), e("button", "Add to playlist"), e("button", "Play")]
+    rows = [e("button", "Play Stick Season (Her Version)"), e("button", "Pause Stick Season"), e("button", "Play Stick Season - Live From Fenway Park")]
+    found = bar + chips + card + rows
+    c = music._card(found)
+    assert c and c["title"] == "Stick Season" and c["kind"] == "Song" and c["by"] == "Noah Kahan" and c["button"] is card[-1], c
+    # an artist or album card works the same; no card (e.g. only rows) means none
+    art = [e("dataitem", "Noah Kahan"), e("link", "Noah Kahan"), e("dataitem", "Artist"), e("button", "Play")]
+    assert music._card(bar + chips + art + rows)["kind"] == "Artist"
+    assert music._card(bar + chips + rows) is None
+    assert music._card(bar) is None
+    print("spotify top result card ok")
+
+
+def test_spotify_other_version_playing_is_not_already_playing():
+    import music
+    # "Stick Season" when "Deeps - Stick Season (Her Version)" is on: not the same song, so it must search (and so reach the top result)
+    assert music._like("Stick Season", "Deeps - Stick Season (Her Version)") >= 0.85  # the old one-way check said yes
+    assert music._like("Stick Season (Her Version)", "Stick Season") < 0.85  # the reverse check says no
+    assert music._like("Believer", "Believer") >= 0.85
+    print("spotify same-song check ok")
+
+
+def test_whatsapp_message_is_parsed_and_only_sent_after_a_yes():
+    import wasend, whatsapp, bubble, brain, agent
+    assert wasend.parse("Send a WhatsApp message to Reyaansh saying I'll be late") == ("Reyaansh", "I'll be late")
+    assert wasend.parse("message Priya Sharma that dinner is at eight") == ("Priya Sharma", "Dinner is at eight")
+    assert wasend.parse("send a message to Sneha on WhatsApp saying happy birthday") == ("Sneha", "Happy birthday")
+    assert wasend.parse("tell Reyaansh that I am on my way") == ("Reyaansh", "I am on my way")
+    for talk in ("tell me a joke", "message me later", "open whatsapp", "play Believer", "send it to him", "what is the message"):
+        assert wasend.parse(talk) is None, talk
+    # the driver: type into "Type a message", press Enter with the yes, then check the message is in the chat
+    h = FakeWhatsAppHands()
+    w = whatsapp.WhatsApp(lambda q: True, h=h, pause=lambda s: None)
+    out = w.send("Reyaansh", "Hello how are you")
+    assert out == "Sent to Reyaansh." and h.sent == ["Hello how are you"], (out, h.log)
+    assert ("type", "Hello how are you", "Type a message to Reyaansh") in h.log and ("click", "Send", True) in h.log, h.log
+    # the quiet press is ignored by the real WhatsApp: it tries the next way, ending with the real mouse
+    h = FakeWhatsAppHands(opens=False)
+    out = whatsapp.WhatsApp(lambda q: True, h=h, pause=lambda s: None).send("Reyaansh", "Hi")
+    assert out == "Sent to Reyaansh." and [x for x in h.log if x[0] == "press"] == [("press", "auto"), ("press", "post"), ("press", "mouse")], h.log
+    # no matching row, or a chat that never opens: nothing is typed into any message box
+    for kw in ({"rows_ok": False}, {"chat": "Someone Else"}):
+        h = FakeWhatsAppHands(**kw)
+        try:
+            whatsapp.WhatsApp(lambda q: True, h=h, pause=lambda s: None).send("Reyaansh", "Hi")
+            raise SystemExit("should not have sent " + str(kw))
+        except ValueError:
+            pass
+        assert not h.sent and not any(x[0] == "type" and x[2].startswith("Type a message") for x in h.log), h.log
+    # a draft already in the chat is left alone
+    h = FakeWhatsAppHands(); h.draft = "half written"
+    try:
+        whatsapp.WhatsApp(lambda q: True, h=h, pause=lambda s: None).send("Reyaansh", "Hi")
+        raise SystemExit("should have left the draft")
+    except ValueError as e:
+        assert "draft" in str(e) and not h.sent
+    # the model tool and the plain request only appear when Pookie's words ask for them
+    names = lambda text: {t["function"]["name"] for t in brain.pick_tools("messaging", agent.TOOLS, allow_call=False, allow_send=bool(agent.SENDING.search(text)))}
+    assert "send_whatsapp" in names("send Ravi a message") and "send_whatsapp" not in names("what is the weather")
+    # the orb: no yes, nothing sent; codes and passwords are refused before asking
+    said, asked, sends = [], [], []
+    class WA:
+        def __init__(self, confirm): pass
+        def send(self, n, m): sends.append((n, m)); return "Sent to " + n + "."
+    import types as _t
+    app = _t.SimpleNamespace(agent=_t.SimpleNamespace(busy=False), mouth=_t.SimpleNamespace(speaking=False, say=lambda t: said.append(t)), confirm=lambda q: asked.append(q) or ANSWER[0])
+    real = whatsapp.WhatsApp
+    whatsapp.WhatsApp = WA
+    try:
+        ANSWER = [False]
+        bubble.App._send_message(app, "Reyaansh", "Hello")
+        assert not sends and asked and "Send this to Reyaansh on WhatsApp: Hello" in asked[-1] and "didn't send" in said[-1], (asked, said)
+        ANSWER[0] = True
+        bubble.App._send_message(app, "Reyaansh", "Hello")
+        assert sends == [("Reyaansh", "Hello")] and said[-1].startswith("Sent")
+        n = len(asked)
+        bubble.App._send_message(app, "Reyaansh", "my OTP is 482913")
+        assert len(asked) == n and len(sends) == 1 and "don't send codes" in said[-1]  # refused without even asking
+    finally:
+        whatsapp.WhatsApp = real
+    print("whatsapp message ok")
 
 
 if __name__ == "__main__":
