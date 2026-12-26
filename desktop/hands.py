@@ -28,7 +28,9 @@ except OSError:  # something loaded earlier (the sound library) already chose fo
     sys.coinit_flags = 2
     import comtypes  # noqa: E402
 import uiautomation as auto  # noqa: E402
+import privacy  # noqa: E402
 import uicache  # noqa: E402
+from common import log  # noqa: E402
 from PIL import Image
 
 u32 = ctypes.windll.user32
@@ -47,10 +49,10 @@ class Busy(Exception):
     """The user is using the mouse themselves."""
 
 
-BLOCK_APPS = {"claude.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "regedit.exe",
+BLOCK_APPS = {"claude.exe", "protonpass.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "regedit.exe",
               "mmc.exe", "keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe", "sechealthui.exe",
               "searchhost.exe", "startmenuexperiencehost.exe", "consent.exe", "credentialuibroker.exe"}
-PRIVATE = re.compile(r"net ?banking|\bbank\b|password|passkey|wallet|1password|bitwarden|\bkeys?\b.*(api|secret)|api keys?|\.env\b|\bclaude\b", re.I)
+PRIVATE = re.compile(r"proton ?pass|net ?banking|\bbank\b|password|passkey|wallet|1password|bitwarden|\bkeys?\b.*(api|secret)|api keys?|\.env\b|\bclaude\b", re.I)
 NEVER = re.compile(r"\b(pay|pay now|buy|buy now|purchase|place (your )?order|checkout|transfer|withdraw|deposit|trade|sell|delete|erase|format|empty (recycle )?(bin|trash))\b", re.I)
 ALWAYS = r"(?!)"  # matches nothing: sending and posting get one yes every time, as Pookie's rules say
 # Button word -> the user's own words that mean they want it. If they said one of them, she doesn't ask.
@@ -134,6 +136,15 @@ def windows():
 
     u32.EnumWindows(each, 0)
     return out
+
+
+def away():
+    """Seconds since the mouse or keyboard was last touched."""
+    class Last(ctypes.Structure):
+        _fields_ = [("size", wintypes.UINT), ("tick", wintypes.DWORD)]
+    last = Last(8, 0)
+    u32.GetLastInputInfo(ctypes.byref(last))
+    return ((ctypes.windll.kernel32.GetTickCount() - last.tick) & 0xFFFFFFFF) / 1000
 
 
 def note_foreground():
@@ -258,7 +269,29 @@ def _focus(hwnd):
 
 def active_title():
     h = target()
+    if h and (PRIVATE.search(_title(h)) or privacy.match(_title(h), _proc(h)[1])):
+        return "a private window"  # its title can say what is in it
     return f"{_title(h)} ({_proc(h)[1]})" if h else "none"
+
+
+def _hidden(hwnd):
+    """Pookie said never to look at this app: nothing in it is read, whoever asks."""
+    if app := privacy.match(_title(hwnd), _proc(hwnd)[1]):
+        raise Blocked(f"Pookie told me to stay out of {app}.")
+
+
+def blacked(img):
+    """A picture of the whole screen with every private window painted black (where it is really visible)."""
+    out = img.copy()
+    for hwnd, title, exe in reversed(windows()):  # from the back to the front
+        if u32.IsIconic(hwnd):
+            continue
+        l, t, r, b = _rect(hwnd)
+        box = max(l, 0), max(t, 0), min(r, img.width), min(b, img.height)
+        if box[2] > box[0] and box[3] > box[1]:
+            secret = exe in ("protonpass.exe", "keepass.exe", "keepassxc.exe", "1password.exe", "bitwarden.exe") or PRIVATE.search(title) and not re.search(r"\bclaude\b", title, re.I) or privacy.match(title, exe)
+            out.paste((0, 0, 0) if secret else img.crop(box), box)
+    return out
 
 
 def _guard(hwnd):
@@ -267,6 +300,7 @@ def _guard(hwnd):
         raise Blocked("That window runs with admin rights, so I can't touch it.")
     if exe in BLOCK_APPS or PRIVATE.search(title):
         raise Blocked(f"I stay out of {title or exe}. That one is for you to do by hand.")
+    _hidden(hwnd)
 
 
 # ---- seeing ----
@@ -299,6 +333,9 @@ def see(text_limit=2500):
 def settle(most=1.2):
     """Wait for the window to change and stop changing, not for a fixed time: done as soon as it changed and is still, or after 0.2 s if nothing changed."""
     hwnd, start = target(), time.time()
+    if hwnd and _proc(hwnd)[1] in _heavy:  # one count of WhatsApp's window takes 2.5 s: a short fixed wait is far quicker
+        time.sleep(min(0.3, most))
+        return
     first = last = None
     with _com():
         while hwnd and time.time() - start < most:
@@ -322,7 +359,7 @@ def _count(hwnd):
         return 0
 
 
-_heavy = {"whatsapp.root.exe"}  # apps that list thousands of things scrolled out of sight
+_heavy = {"whatsapp.root.exe", "spotify.exe"}  # apps that list thousands of things scrolled out of sight
 _LEAF = {50000, 50002, 50004, 50006, 50013, 50020}
 
 
@@ -347,6 +384,7 @@ def _visible(hwnd, iua, cache, secs=1.2):
 
 
 def _scan(hwnd):
+    _hidden(hwnd)
     found = _scan_raw(hwnd)
     try:
         uicache.remember(_proc(hwnd)[1], found, _plainly)
@@ -769,10 +807,11 @@ def type_in_edit(text, pick, clear=True, keys=True):
     return type_text(text, hits[0], clear=clear, quiet=not keys)
 
 
-def press_where(choose, yes=False, how="auto"):
+def press_where(choose, yes=False, how="auto", label=None):
     """Press the one element that choose(found) points at (it returns an index into the scanned list, or None). For rows whose name carries more than the name
     (a chat row also has a time and the last message). how: "auto" (the quiet way first), "post" (a click sent to the window) or "mouse" (the real mouse,
-    only while Pookie is not using it)."""
+    only while Pookie is not using it). label: what the element really is, for the safety check, when its name also holds somebody's text: a chat row carries the
+    last message, and a "send" or "pay" in there is not a button."""
     global _elements
     _hands_off(mouse=False)
     hwnd = target()
@@ -782,6 +821,8 @@ def press_where(choose, yes=False, how="auto"):
     i = choose(found)
     if i is None:
         raise Unsure("that one")
+    if label is not None:
+        found[i] = {**found[i], "name": label}
     _elements = found
     if how == "auto":
         return click(i, yes=yes)
@@ -857,6 +898,7 @@ def type_text(text, element=None, clear=False, quiet=True):
     text = str(text)[:3000]
     if _task:
         _task["typed"] = text
+    quiet = quiet and _proc(target())[1] != "whatsapp.root.exe"  # WhatsApp shows a value set quietly but never uses it: real keys there
     if element is not None:
         e = _element(element, quiet=True)
         if e["kind"] not in ("edit", "combo", "document"):
@@ -897,19 +939,64 @@ def type_text(text, element=None, clear=False, quiet=True):
         _combo("ctrl+a")
     if u32.GetForegroundWindow() != hwnd:
         raise Busy
+    held = _held()
+    _keys_in(text, hwnd, 0.004)
+    if held is not None and not _arrived(text, held):  # a busy window (a long note) garbles fast keys: take it back and type it slowly
+        log.info("typing came out wrong: once more, slowly")
+        _combo("ctrl+z")
+        time.sleep(0.3)
+        if _held() != held:
+            raise ValueError("The text came out wrong in that window. Look at it before going on.")
+        _keys_in(text, hwnd, 0.03)
+        if not _arrived(text, held):
+            raise ValueError("The text came out wrong in that window. Look at it before going on.")
+    return "Typed it."
+
+
+def _keys_in(text, hwnd, gap):
     rest = _mouse()
     for line_no, line in enumerate(text.replace("\r", "").split("\n")):
         if line_no:
             _combo("shift+enter")  # a new line, never an accidental send
-        data = line.encode("utf-16-le")
-        for j in range(0, len(data), 32):  # 16 letters at a time
+        for ch in line:  # one letter at a time: several at once came out as "hello yyyyyyyyyy" in a long note
             here = _mouse()
             if u32.GetForegroundWindow() != hwnd or abs(here[0] - rest[0]) + abs(here[1] - rest[1]) > 12:
                 raise Busy  # never spill text into another window or box
-            codes = [int.from_bytes(data[k:k + 2], "little") for k in range(j, min(j + 32, len(data)), 2)]
+            data = ch.encode("utf-16-le")
+            codes = [int.from_bytes(data[k:k + 2], "little") for k in range(0, len(data), 2)]
             _input([_INPUT(1, _U(ki=_KI(0, c, 4 | f, 0, 0))) for c in codes for f in (0, 2)])
-            time.sleep(0.012)
-    return "Typed it."
+            time.sleep(gap)
+
+
+def _held():
+    """All the text in the box that has the keyboard, or None if it can't be read."""
+    with _com():
+        try:
+            c = auto.GetFocusedControl()
+            if not c or c.IsPassword or c.ControlTypeName not in ("EditControl", "DocumentControl"):
+                return None
+            t = c.GetPattern(auto.PatternId.TextPattern)
+            if t:
+                return t.DocumentRange.GetText(200_000)
+            v = c.GetPattern(auto.PatternId.ValuePattern)
+            return v.Value if v else None
+        except Exception:  # noqa: BLE001
+            return None
+
+
+def _arrived(text, before):
+    """Is the typed text now there (more often than before)? Spaces and line ends are written differently by some apps, and some correct quotes: compared by letters and digits."""
+    bare = lambda t: re.sub(r"[\W_]+", "", t).lower()  # noqa: E731
+    want = bare(text)
+    if not want:
+        return True
+    was = bare(before).count(want)
+    for _ in range(12):
+        now = _held()
+        if now is None or bare(now).count(want) > was or bare(now) == want:
+            return True
+        time.sleep(0.08)
+    return False
 
 
 def _combo(keys):
@@ -951,6 +1038,45 @@ def press_keys(keys, times=1, yes=False):
     return f"Pressed {keys}" + (f" {times} times." if times > 1 else ".")
 
 
+def selection():
+    """The text the user has selected in their window: asked from the window itself, or copied with Ctrl+C when it can't say. "" when nothing is selected."""
+    hwnd = target()
+    _guard(hwnd)
+    if not _focus(hwnd):
+        raise ValueError("Windows wouldn't bring that window to the front.")
+    with _com():
+        try:
+            c = auto.GetFocusedControl()
+        except Exception:  # noqa: BLE001
+            c = None
+        if c and (c.IsPassword or SECRET_FIELD.search(c.Name or "")):
+            raise Blocked("That's a password or code box, so I didn't read it.")
+        for _ in range(8):
+            if not c:
+                break
+            try:
+                t = c.GetPattern(auto.PatternId.TextPattern)
+                got = "\n".join(r.GetText(20_000) for r in t.GetSelection()) if t else ""
+                if got.strip():
+                    return got
+                c = c.GetParentControl()
+            except Exception:  # noqa: BLE001
+                break
+    before = u32.GetClipboardSequenceNumber()
+    press_keys("ctrl+c")
+    for _ in range(10):
+        time.sleep(0.05)
+        if u32.GetClipboardSequenceNumber() != before:  # nothing selected: the clipboard is not touched, and old text there is never taken for the selection
+            time.sleep(0.05)
+            return copied()
+    return ""
+
+
+def copied():
+    """The text on the clipboard."""
+    return auto.GetClipboardText() or ""
+
+
 def scroll(direction="down", amount=5):
     _hands_off(mouse=False)
     hwnd = target()
@@ -966,15 +1092,27 @@ def scroll(direction="down", amount=5):
 def switch_window(name):
     best = _best_window(name)
     if not best:
-        return "No open window matches. Open windows: " + "; ".join(t[:50] for _, t, _e in windows()[:12])
+        return "No open window matches. Open windows: " + "; ".join(t[:50] for _, t, e in windows()[:12] if not PRIVATE.search(t) and not privacy.match(t, e))
     _guard(best[0])
     _focus(best[0])
     return f"Switched to {best[1][:80]}."
 
 
-def _best_window(name):
+def _best_window(name, own=False):
+    """The open window that fits this name best: the app itself before a page or chat that only mentions it ("WhatsApp" was once the Claude window whose title held that word).
+    own: only the app's own window, never one that merely has the word in its title."""
     want = name.lower().strip()
-    return next((w for w in windows() if want in w[1].lower() or want.replace(" ", "") in w[2]), None)
+    short = want.replace(" ", "")
+
+    def rank(w):
+        title, exe = w[1].lower().strip(), str(w[2]).lower()
+        app = exe.rsplit(".exe", 1)[0].split(".root")[0]
+        if title == want or app == short:
+            return 0
+        if short in exe or re.search(rf"[-\u2013\u2014|] {re.escape(want)}$", title) and exe not in BLOCK_APPS:
+            return 1
+        return 2 if want in title and not own and exe not in BLOCK_APPS else 9
+    return min((w for w in windows() if rank(w) < 9), key=rank, default=None)
 
 
 def load_apps():
@@ -1003,7 +1141,7 @@ def open_app(name):
         return f"There's no app called {name} in the Start menu. If it's a website, use open_url."
     if re.search(r"uninstall|powershell|command prompt|terminal|registry", found, re.I):
         raise Blocked(f"I don't open {found}. Please open it yourself.")
-    open_already = _best_window(found)
+    open_already = _best_window(found, own=True)
     if open_already:
         _focus(open_already[0])
         return f"{found} was already open, so I brought it to the front."

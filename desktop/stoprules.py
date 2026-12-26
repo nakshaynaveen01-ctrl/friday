@@ -3,6 +3,7 @@ The same word inside a longer sentence ("please stop the music", "I can't stop l
 memory/desktop/stops.log on this PC (never uploaded) so the real cause of a stop can be read afterwards."""
 import logging
 import logging.handlers
+import os
 import re
 import time
 
@@ -29,7 +30,7 @@ def needs_restart(age, alive, limit=10):
 
 _log = logging.getLogger("friday.stops")
 if not _log.handlers:
-    _h = logging.handlers.RotatingFileHandler(DATA / "stops.log", maxBytes=300_000, backupCount=1, encoding="utf-8")
+    _h = logging.handlers.RotatingFileHandler(DATA / ("stops.log" if not os.environ.get("FRIDAY_LOG") else "test-stops.log"), maxBytes=300_000, backupCount=1, encoding="utf-8")
     _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
     _log.addHandler(_h)
     _log.setLevel(logging.INFO)

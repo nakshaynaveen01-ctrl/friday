@@ -24,6 +24,7 @@ export function createMemory({ root }) {
   }
 
   // ---- local fallback (laptop without Supabase keys) ----
+  let ramId = 0;
   const ram = { messages: new Map(), summaries: new Map(), seen: new Set(), kv: new Map() };
   const FACTS_FILE = join(root, 'memory', 'facts.json');
   const RULES_FILE = join(root, 'memory', 'rules.json');
@@ -91,8 +92,40 @@ export function createMemory({ root }) {
     if (!content) return;
     if (enabled) return db('friday_messages', { method: 'POST', body: { channel, role, content } });
     const list = ram.messages.get(channel) || [];
-    list.push({ role, content, summarized: false });
+    list.push({ id: ++ramId, role, content, summarized: false, created_at: new Date().toISOString() });
     ram.messages.set(channel, list.slice(-200));
+  }
+
+  // One question and its answer, both or neither. Returns their ids.
+  async function addTurn(channel, user, assistant) {
+    const rows = [['user', user], ['assistant', assistant]].map(([role, content]) => ({ channel, role, content: String(content).slice(0, 4000) }));
+    if (enabled) return (await db('friday_messages', { method: 'POST', body: rows, prefer: 'return=representation' })).map((r) => r.id);
+    for (const r of rows) await addMessage(channel, r.role, r.content);
+    return ram.messages.get(channel).slice(-2).map((r) => r.id);
+  }
+
+  // Everything said after this message id (the last few when there is no id yet), oldest first.
+  async function since(channel, id) {
+    if (enabled) {
+      const rows = await db(`friday_messages?channel=eq.${encodeURIComponent(channel)}&select=id,role,content,created_at&${id === null ? 'order=id.desc&limit=8' : `id=gt.${Math.floor(id)}&order=id.asc&limit=40`}`);
+      return id === null ? rows.reverse() : rows;
+    }
+    const list = ram.messages.get(channel) || [];
+    return id === null ? list.slice(-8) : list.filter((m) => m.id > id).slice(0, 40);
+  }
+
+  // Exactly these facts, no guessing.
+  async function removeFacts(facts) {
+    const drop = new Set(facts.map((f) => f.toLowerCase()));
+    if (enabled) {
+      const ids = (await listFacts('fact')).filter((r) => drop.has(r.fact.toLowerCase())).map((r) => r.id);
+      if (ids.length) { await db(`friday_facts?id=in.(${ids.join(',')})`, { method: 'DELETE' }); cache.delete('fact'); }
+    } else await writeJ(FACTS_FILE, (await readJ(FACTS_FILE)).filter((r) => !drop.has((r.fact || '').toLowerCase())));
+  }
+
+  async function unsee(id) {
+    ram.seen.delete(id);
+    if (enabled) await db(`friday_seen?id=eq.${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   async function recentMessages(channel, n = 8) {
@@ -150,5 +183,5 @@ export function createMemory({ root }) {
     ram.kv.set(key, value);
   }
 
-  return { enabled, listFacts, addFact, forget, relevantFacts, addMessage, recentMessages, getSummary, maybeSummarize, firstSeen, kvGet, kvSet };
+  return { enabled, listFacts, addFact, forget, relevantFacts, addMessage, addTurn, since, removeFacts, unsee, recentMessages, getSummary, maybeSummarize, firstSeen, kvGet, kvSet };
 }

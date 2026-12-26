@@ -48,14 +48,19 @@ import hands  # noqa: E402
 import quick  # noqa: E402
 import voice_id  # noqa: E402
 import web  # noqa: E402
-from agent import Agent  # noqa: E402
+from agent import ACCOUNTS, DAY, Agent  # noqa: E402
 from blob import BANDS, COLORS, SIZE, Blob  # noqa: E402
 from captions import Captions, Layer  # noqa: E402
 from jobs import START, Jobs  # noqa: E402
 from livebar import LiveBar  # noqa: E402
 import jobspanel  # noqa: E402
 import phone as phonebook  # noqa: E402
+import privacy  # noqa: E402
+import remote  # noqa: E402
+import schedule  # noqa: E402
+import shared  # noqa: E402
 import wasend  # noqa: E402
+import words  # noqa: E402
 from stoprules import log_stop, needs_restart  # noqa: E402
 from voice import CANCEL, NO, YES, Ears, Mouth, learn, stops, yesno  # noqa: E402
 
@@ -110,6 +115,14 @@ class App:
         self.panel, self.badge = jobspanel.Panel(self.root, self.jobs, lambda j: self.heard(f"show me {j.name}") if j.state != "waiting" else self.jobs.show(j)), jobspanel.Badge(self.root, lambda: self.panel.open())
         self.todo, self.turn = [], threading.Lock()  # tasks waiting for their turn
         self.mouth.hold = lambda: self.ears.talking
+        self.last_words, self.learned = ("", 0.0), None  # the last request (to put a misheard word right), the word learned last
+        self.remote = remote.Remote(self, self._cloud)
+        self.agent.shared = shared.Shared(self.agent, self._cloud)
+        self.agent.shared.start()
+        self.mouth.say = self.remote.wrap(self.mouth.say, lambda t: self.show(t, "", 6), FILLERS)
+        self.remote.start()
+        self.sched = schedule.Schedule()
+        threading.Thread(target=self._scheduler, daemon=True).start()
         self.ears.start()
         threading.Thread(target=hands.load_apps, daemon=True).start()
         threading.Thread(target=self._reminders, daemon=True).start()
@@ -155,11 +168,28 @@ class App:
         self.mouth.say(random.choice(GREETINGS))
 
     def heard(self, text, woke=True, sure=True):
+        self.remote.local()
+        p = self.pending
+        if p and p.get("options") and (choice := wasend.pick(text, p["options"])):
+            p["pick"] = choice
+            p["done"].set()
+            return
+        if p and p.get("edits") is not None and (change := wasend.edit(text, p["edits"])) and not (change[0] == "to" and yesno(text) and change[1].lower().split()[0] == p["name"].lower().split()[0]):
+            p["edit"] = change  # "yes, send it to Rahul" about Rahul is a plain yes
+            p["done"].set()
+            return
         m = ANSWER_CALLS.search(text)
         if m:  # a standing setting, so only her own words change it
             SETTINGS["answer_calls"] = not m.group(1)
             save_settings()
             self.mouth.say("Okay. I'll pick up your WhatsApp calls after a few rings, take a message and tell you. Say stop answering my calls to turn it off." if not m.group(1) else "Okay, I won't answer your calls.")
+            return
+        if not p and (told := privacy.said(text, self._app_named)):  # "never look at my WhatsApp": a standing setting too
+            if told[1] is not None:
+                SETTINGS["private_apps"] = told[1]
+                save_settings()
+            self.mouth.stop()
+            self.mouth.say(told[0])
             return
         if stops(text) or CANCEL.match(text):
             log_stop("sleep" if stops(text) else "cancel", text, busy=self.agent.busy, speaking=self.mouth.speaking, waiting=bool(self.pending), jobs=len(self.jobs.running()), woke=woke)
@@ -195,6 +225,21 @@ class App:
                     time.sleep(0.05)
                 self.heard(text, woke, sure)
             threading.Thread(target=again, daemon=True).start()
+        elif not self.pending and (fixed := self._words(text)) is not None:
+            self.mouth.stop()
+            if fixed[0]:
+                self.mouth.say(fixed[0])
+            if fixed[1]:
+                self.heard(fixed[1], woke, sure)
+        elif not self.pending and (planned := self.sched.said(text)) is not None:  # "remind me tomorrow at 9 ...", "every morning at 8 ...", "cancel the gym reminder"
+            if not self.agent.busy:
+                self.mouth.stop()
+            self.ui.put(self.captions.clear)
+            self.agent.remember(text, planned)
+            self.mouth.say(planned)
+        elif not self.in_call and not self.pending and (picked := self._picked(text)):  # "send the selected text to my WhatsApp"
+            self.mouth.stop()
+            threading.Thread(target=self._send_picked, args=picked, daemon=True).start()
         elif not self.in_call and not self.pending and (to_send := wasend.parse(text)):  # "send Reyaansh a message saying ...": done by a ready-made routine, no model
             self.mouth.stop()
             threading.Thread(target=self._send_message, args=to_send, daemon=True).start()
@@ -241,6 +286,32 @@ class App:
             self.note(f"“{text[:60]}”")
             threading.Thread(target=self._do, args=(text, sure), daemon=True).start()
 
+    def _words(self, text):
+        """Is this about a word she misheard? (what to say, the last request put right to do again), or None. Learns it for next time."""
+        (before, at), now = self.last_words, time.time()
+        if words.SHOW.match(text):
+            rows = words.pairs()
+            if rows:
+                os.startfile(words.FILE)
+            return (f"I've learned {len(rows)}: " + ", ".join(f"{a} is {b}" for a, b in rows[-5:]) + ". They're open on the laptop, delete any line you don't want." if rows else "None yet. When I mishear something, say: no, I said, and then the right words."), ""
+        if m := words.FORGET.match(text):
+            return ("Forgotten." if words.remove(m["word"]) else "I hadn't learned that one."), ""
+        if self.learned and now - self.learned[1] < 120 and words.UNDO.match(text):
+            words.remove(self.learned[0])
+            self.learned = None
+            return "Forgotten.", ""
+        if (m := words.WHEN.match(text)) and words.close(m["wrong"], m["right"]) >= 0.55 and words.add(m["wrong"], m["right"]):  # it sounds alike: a mishearing. Otherwise it's a nickname, for her notes
+            self.learned = (words._bare(m["wrong"]), now)
+            return f"Okay. {m['wrong']} is {m['right']}.", ""
+        if (m := words.FIX.match(text)) and before and now - at < 90 and (got := words.misheard(before, m["right"], m["wrong"])):
+            self.last_words = (got[1], now)
+            if words.add(got[0], m["right"]):
+                self.learned = (got[0], now)
+            return "", got[1]
+        if len(text.split()) > 1:
+            self.last_words = (text, now)
+        return None
+
     def _background(self, text):
         """A request that is a piece of work, not a direct action on what's on screen: it goes to a background job by default."""
         if len(text.split()) < 5 or not TASK_WORDS.search(text) or DIRECT.search(text) or self.agent.handed or len(self.jobs.running()) >= self.jobs.MOST:
@@ -275,29 +346,138 @@ class App:
         """The model asked to send a WhatsApp message (for a request the plain parser did not understand). Same careful routine."""
         if self.in_call:
             return "I'm on a call, so I didn't send it."
+        same, now = (name.lower().strip(), " ".join(re.findall(r"\w+", message.lower()))), time.time()
+        if self._asked[0] == same and now - self._asked[1] < 60:  # the model sometimes asks for the same message twice in one go (23 Dec)
+            return "Already asking Pookie about this message. Say nothing more."
+        self._asked = (same, now)
         threading.Thread(target=self._send_message, args=(name, message), daemon=True).start()
         return "Asking Pookie to confirm the message. Say nothing more."
 
+    @staticmethod
+    def _app_named(name):
+        """The real name of an app or site Pookie means, or None."""
+        try:
+            app = hands.find_app(name, exact=True)
+            if not app and len(name) > 3:  # "Teams" is "Microsoft Teams": one app with this whole word in its name, never a guess between two
+                fits = [a for a in hands.load_apps() if re.search(rf"\b{re.escape(name)}\b", a, re.I)]
+                app = fits[0] if len(fits) == 1 else None
+        except Exception:  # noqa: BLE001
+            app = None
+        return app if app and len(name) > 3 else name.title().replace("Youtube", "YouTube").replace("Linkedin", "LinkedIn") if name.lower() in quick.SITES and len(name) > 1 else None
+
+    def _picked(self, text):
+        import listen
+        return wasend.picked(text, listen.contacts())
+
+    def _send_picked(self, where, name):
+        """Send the text Pookie selected or copied. Taken once, read back, and it goes out only after a yes, like every message."""
+        while self.agent.busy or self.mouth.speaking:
+            time.sleep(0.2)
+        try:
+            text = wasend.tidy(hands.copied() if where == "copied" else hands.selection())
+        except hands.Blocked:
+            return self.mouth.say("I stay out of that window, so I can't take the text myself. Press Control C, then say: send what I copied to my WhatsApp.")
+        except Exception as e:  # noqa: BLE001
+            log.info("taking the %s text failed: %s", where, type(e).__name__)
+            return self.mouth.say("I couldn't read that text. Press Control C, then say: send what I copied to my WhatsApp.")
+        if not text:
+            return self.mouth.say("There's no text on the clipboard." if where == "copied" else "Nothing is selected in that window. Select the text and ask me again.")
+        if len(text) > 3000:  # typing stops there, and half a message must never go out
+            return self.mouth.say("That's too long for me to type into WhatsApp. Paste it yourself, or pick a shorter part.")
+        self._send_message(name, text)
+
+    _one_message, _asked = threading.Lock(), (None, 0.0)
+
     def _send_message(self, name, message):
+        """One message at a time: with two questions open at once, a yes could land on the wrong one."""
+        with self._one_message:
+            self._send_one(name, message)
+
+    def _send_one(self, name, message):
         """Read the message back, send it only after Pookie's spoken yes, and say what really happened."""
         import listen
         import whatsapp
         while self.agent.busy or self.mouth.speaking:
             time.sleep(0.2)
-        name = listen.fix_people(f"message {name}").removeprefix("message ").strip() or name  # her contacts' spelling
-        if hands.CODE.search(message) or hands.SECRET_FIELD.search(message):
-            self.mouth.say("I don't send codes, passwords or card details in messages. That one is yours to send.")
-            return
-        if not self.confirm(f"Send this to {name} on WhatsApp: {message}. Say yes to send."):
-            self.mouth.say("Okay, I didn't send it.")
-            return
-        try:
-            result = whatsapp.WhatsApp(self.confirm).send(name, message)
-        except Exception as e:  # noqa: BLE001
-            log.info("whatsapp send failed at stage %s: %s", "?", type(e).__name__)
-            result = str(e)[:160] if isinstance(e, (ValueError, hands.Unsure, hands.Blocked)) else "I couldn't send it. WhatsApp didn't answer the way I expected."
-        log.info("whatsapp message: %s", "sent" if result.startswith("Sent") else "not confirmed")
-        self.mouth.say(result)
+        people, chosen, result = listen.contacts(), False, "Okay, I left it. Nothing was sent."
+
+        def person(n):
+            return listen.fix_people(f"message {n}").removeprefix("message ").strip() or n  # her contacts' spelling
+
+        def which(options, who):
+            """Which of them? None if that stays unclear."""
+            options = options[:4]
+            return self._question(f"Which {who.split()[0]}: {', '.join(options[:-1])} or {options[-1]}?", options=options).get("pick")
+        mine = None
+        if name.lower().strip() in ("you", "me", "myself"):  # Pookie's own chat
+            mine = whatsapp.my_chat()
+            if not mine:
+                self.mouth.say("I haven't seen your own chat in WhatsApp yet. Open it once, then ask me again.")
+                return self._next()
+        name, chosen = mine or person(name), bool(mine)
+        for _ in range(8):  # every change is read back and needs its own yes
+            if hands.CODE.search(message) or hands.SECRET_FIELD.search(message):
+                result = "I don't send codes, passwords or card details in messages. That one is yours to send."
+                break
+            fits = wasend.called(name, people)
+            if not chosen and len(fits) > 1:
+                name = which(fits, name)
+                chosen = True
+                if not name:
+                    result = "I wasn't sure who, so I didn't send it."
+                    break
+            elif not chosen and fits:
+                name = fits[0]
+            p = self._question(f"Send this to {'your own chat' if name == mine else name} on WhatsApp: {wasend.aloud(message)}. Say yes to send.", edits=people, name=name)
+            if p.get("edit"):
+                what, new = p["edit"]
+                if what == "change":
+                    message = new
+                elif what == "add":
+                    message = message.rstrip() + ("" if message.rstrip()[-1:] in ".!?," else ".") + " " + new[0].upper() + new[1:]
+                elif what == "to":
+                    name, chosen = person(new), False
+                else:
+                    rest = [c for c in wasend.called(name.split()[0], people) if c != name]
+                    other = rest[0] if len(rest) == 1 else which(rest, name) if rest else None
+                    if not other:
+                        result = f"I don't know another {name.split()[0]}. Say it again with the full name. Nothing was sent."
+                        break
+                    name, chosen = other, True
+                continue
+            if not p["yes"]:
+                result = "Okay, I didn't send it." if p["answered"] else "I didn't hear a yes, so I didn't send it."
+                break
+            while True:  # the screen is hers alone until it is sent: another request waits its turn instead of clicking in between
+                with self.turn:
+                    if not self.agent.busy:
+                        self.agent.busy = True
+                        break
+                time.sleep(0.1)
+            self.agent.stop_flag = False
+            wa = whatsapp.WhatsApp(self.confirm, stopped=lambda: self.agent.stop_flag)
+            several = None
+            try:
+                hands.begin("send a WhatsApp message")
+                result = wa.send(name, message)
+            except whatsapp.Several as e:
+                several = e.names
+            except Exception as e:  # noqa: BLE001
+                log.info("whatsapp send failed at stage %s: %s (%s)", wa.stage or "?", type(e).__name__, hands.why(str(e)))
+                result = str(e)[:160] if isinstance(e, (ValueError, hands.Unsure, hands.Blocked)) else "I couldn't send it. WhatsApp didn't answer the way I expected."
+            finally:
+                hands.finish()
+                self.agent.busy = False
+            if several:  # nothing was typed yet: choose, then the new name is read back for its own yes
+                name = which(several, name)
+                chosen = True
+                if name:
+                    continue
+                result = "I wasn't sure who, so I didn't send it."
+            log.info("whatsapp message: %s", "sent" if result.startswith("Sent") else "not confirmed")
+            break
+        self.mouth.say(result.replace(mine, "your own chat") if mine else result)
+        self._next()
 
     def _save_number(self, name, number):
         while self.agent.busy or self.mouth.speaking:
@@ -497,7 +677,7 @@ class App:
     def _meanwhile(self, text, sure):
         """Said while a task runs: talk is answered at once, another task waits for its turn."""
         answer = self.agent.aside(text)
-        if answer is None and route_busy(text, len(self.jobs.running()), self.jobs.MOST) == "job" and not self.pending:
+        if answer is None and route_busy(text, len(self.jobs.running()), self.jobs.MOST) == "job" and not self.pending and not quick.steps(text):
             log.info("a second task, so it runs alongside the first")  # two things at once: this one goes to the background
             self.mouth.say(self.start_job(text))
         elif answer is None:
@@ -670,21 +850,24 @@ class App:
         jobspanel.toast("Friday: job finished" if ok else "Friday: job got stuck", job.name[:80] + (f" ({len(job.unfinished)} part(s) not finished)" if ok and job.unfinished else ""))
         extra = f" {len(job.unfinished)} part{'s' if len(job.unfinished) > 1 else ''} not finished, it's in the page." if ok and job.unfinished else ""
         self._when_free(lambda: self.mouth.say((f"Pookie, {job.name[:50]} is done." if ok else f"Pookie, {job.name[:50]} got stuck.") + extra))
+        self.remote.add(job.result)
         if job.phone:
             self._say_phone((("Done, Pookie.\n" if job.state == "done" else "Got stuck, Pookie.\n") + job.result)[:1400])
 
-    def _cloud(self, path, body=None):
+    def _cloud(self, path, body=None, timeout=15):
         """The online copy (where WhatsApp lands). Same passcode; only this laptop's orb says it's a job."""
         base = (ENV.get("FRIDAY_URL") or "").rstrip("/")
         if not base.startswith("https://"):
             return None
-        r = httpx.post(base + path, json=body or {}, timeout=15, headers={"x-friday-passcode": ENV.get("FRIDAY_PASSCODE", ""), "x-friday-job": "1"})
+        r = httpx.post(base + path, json=body or {}, timeout=timeout, headers={"x-friday-passcode": ENV.get("FRIDAY_PASSCODE", ""), "x-friday-job": "1"})
         return r.json() if r.status_code == 200 else None
 
     def _phone(self):
         """Tasks Pookie texted from her phone ("pc open my downloads") start as background jobs; the result goes back to her WhatsApp."""
         while True:
             time.sleep(15)
+            if not remote.on():
+                continue
             try:
                 got = self._cloud("/api/pc/take")
             except (httpx.HTTPError, ValueError) as e:
@@ -731,6 +914,72 @@ class App:
         except (httpx.HTTPError, ValueError):
             log.info("couldn't text the phone")
 
+    # ---- reminders and routines ----
+    def add_schedule(self, a):
+        """The model understood a harder phrase: checked here, and only what is really saved is confirmed."""
+        import datetime as dt
+        what, now = " ".join(str(a.get("what", "")).split())[:300], dt.datetime.now()
+        try:
+            at = dt.datetime.fromisoformat(str(a.get("when", "")).strip()[:19].replace("Z", ""))
+        except ValueError:
+            return "That failed: when must look like 2026-12-23T09:00."
+        rep = {"hourly": {"mins": 60}, "daily": {"days": list(range(7)), "h": at.hour, "m": at.minute}, "weekdays": {"days": [0, 1, 2, 3, 4], "h": at.hour, "m": at.minute},
+               "weekly": {"days": [at.weekday()], "h": at.hour, "m": at.minute}}.get(str(a.get("repeat", "no")))
+        if len(what) < 2 or hands.TOLD.search(what):
+            return "That failed: say what it is about."
+        if at <= now:
+            if not rep:
+                return f"That failed: {at:%d %B %H:%M} is already over (now it is {now:%d %B %H:%M})."
+            at = schedule.after(rep, now)
+        return self.sched.add("do" if a.get("kind") == "do" else "remind", what, at, rep)
+
+    def my_day(self):
+        left = self.sched.today()
+        return ("Your reminders today: " + ", ".join(f"{i['what']} at {schedule.clock(i['at'])}" for i in left[:5]) + ".") if left else ""
+
+    def _scheduler(self):
+        time.sleep(20)  # her ears and voice first
+        while True:
+            try:
+                for item, late in self.sched.due():
+                    self._its_time(item, late)
+            except Exception:  # noqa: BLE001
+                log.exception("the schedule failed")
+            time.sleep(3)
+
+    def _its_time(self, item, late):
+        what, missed = item["what"], late > 180
+        log.info("schedule: %s%s", item["kind"], f", {late / 60:.0f} min late" if missed else "")
+        if item["kind"] == "remind":
+            line = f"While I was off, you had a reminder: {what}." if missed else f"Pookie, reminder: {what}."
+            self.sched.fired, self.sched.fired_at = what, self.sched.now()
+            jobspanel.toast("Friday: reminder", what[:120])
+            self._notice("Reminder: " + what, 60)
+            self._when_free(lambda: self.mouth.say(line))
+            if hands.away() > 300 and remote.on():
+                threading.Thread(target=self._say_phone, args=("⏰ " + line,), daemon=True).start()
+        elif late > 2 * 3600:
+            self._when_free(lambda: self.mouth.say(f"I was off when this was due, so I skipped it: {what}."))
+        else:
+            self._when_free(lambda: self._perform(what), limit=1800)
+
+    def _perform(self, what):
+        """Do a planned thing now, the same way as if Pookie had just said it. It brings no yes with it: whatever goes out to somebody is asked first."""
+        if hands.TOLD.search(what):
+            return
+        self.note("Planned: " + what[:60], 8)
+        if to_send := wasend.parse(what):
+            return self._send_message(*to_send)
+        if DAY.match(what) or quick.steps(what) or ACCOUNTS.search(what) or self.agent._just_talk(what):
+            with self.turn:
+                if self.agent.busy:
+                    return self.todo.append((what, True))
+                self.agent.busy = True
+            return self._do(what)
+        problem = self.start_job(what)
+        if problem and "already on" in problem:
+            self.mouth.say(problem)
+
     def _reminders(self):
         """Reminders wait in the server's file until the orb is there to say them."""
         while True:
@@ -750,13 +999,13 @@ class App:
         """A step that goes out to someone needs Pookie's yes. No answer means the job simply waits."""
         def run():
             if job.phone:
-                self._say_phone(f"Needs your yes on the laptop, Pookie: {job.question}")
+                self._say_phone(f"Needs your yes, Pookie, at the laptop or on my Laptop page: {job.question}")
             end = time.time() + 600
             while (self.pending or self.agent.busy or self.mouth.speaking or self.full) and time.time() < end:
                 time.sleep(0.3)
             if not job.question or self.pending or self.full:
                 return
-            p = self.pending = {"done": threading.Event(), "yes": None, "job": job}
+            p = self.pending = {"done": threading.Event(), "yes": None, "job": job, "q": f"{job.name[:60]}: {job.question}", "id": remote.job_qid(job)}
             if self.ears.open:
                 self.mouth.say(f"About that job. {job.question}")
             else:
@@ -783,16 +1032,35 @@ class App:
             self.mouth.say(random.choice(FILLERS))
 
     def confirm(self, question):
-        p = self.pending = {"done": threading.Event(), "yes": False}
+        return self._question(question)["yes"]
+
+    def _question(self, question, edits=None, options=None, name=""):
+        """Ask out loud and wait. No answer: asked once more, and silence is never a yes. edits (her contacts): the message in the question may be changed instead.
+        options: names to choose from. The answer: yes, answered, edit, pick."""
+        p = self.pending = {"done": threading.Event(), "yes": False, "q": question, "id": f"q{time.time_ns()}", "edits": edits, "options": options, "name": name}
         self.mouth.say(question)
-        self.ui.put(lambda: setattr(self.captions, "ask", True))
-        self.note("say yes or no", 30)
+        self.ui.put(lambda: setattr(self.captions, "ask", not options))
+        self.note("say which one" if options else "yes, no, or say what to change" if edits is not None else "say yes or no", 60)
         self.state = "awake"
-        p["done"].wait(20)
+        p["answered"] = self._answered(p, 20)
+        if not p["answered"] and not question.startswith("Pookie, is that you"):
+            self.mouth.say("I didn't hear which one. Say the name." if options else "I didn't hear an answer. Yes or no?")
+            p["answered"] = self._answered(p, 15)
         self.pending = None
         self.ui.put(lambda: (self.captions.clear(), self.captions.status("Okay", 30)))
-        log.info("confirmation: %s", "yes" if p["yes"] else "no")
-        return p["yes"]
+        log.info("confirmation: %s", "no answer" if not p["answered"] else "changed" if p.get("edit") or p.get("pick") else "yes" if p["yes"] else "no")
+        return p
+
+    def _answered(self, p, secs):
+        """The clock starts when she has finished the question: a long message used to eat the time for the answer."""
+        began = last = time.time()
+        while not p["done"].wait(0.1):
+            now = time.time()
+            if self.mouth.speaking and now - began < 90:
+                last = now
+            elif now - last > (120 if self.remote.quiet() else secs):  # on the phone it takes longer to see it
+                return False
+        return True
 
     def _button(self, yes):
         if self.pending:
@@ -843,6 +1111,9 @@ class App:
         if voice_id.active():
             m.add_command(label="Forget my voice", command=voice_id.forget)
         m.add_command(label="Forget what you learned", command=self.agent.memory.forget)
+        m.add_command(label="Turn phone access off" if remote.on() else "Turn phone access on", command=self._phone_access)
+        m.add_command(label="Stop sharing chats with my phone" if shared.on() else "Share chats with my phone", command=self._share)
+        m.add_command(label="Words I learned", command=lambda: self.heard("show the words you learned"))
         m.add_command(label="Show my jobs", command=lambda: self.ui.put(self.panel.open))
         if self.jobs.all:
             m.add_command(label="Show me your work", command=lambda: self.heard("show me"))
@@ -852,6 +1123,17 @@ class App:
         m.add_separator()
         m.add_command(label="Close Friday", command=self.root.destroy)
         m.tk_popup(e.x_root, e.y_root)
+
+    def _share(self):
+        SETTINGS["shared_memory"] = not shared.on()
+        save_settings()
+        self.agent.shared.go.set()
+        self.show("One chat everywhere" if shared.on() else "Chats stay on this laptop", "the web page and WhatsApp know what we said here" if shared.on() else "nothing new is sent to the online copy", 4)
+
+    def _phone_access(self):
+        SETTINGS["phone_access"] = not remote.on()
+        save_settings()
+        self.show("Phone access on" if remote.on() else "Phone access off", "your phone can use me on this laptop" if remote.on() else "nothing from your phone reaches this laptop", 4)
 
     def _mic(self):
         on = SETTINGS["listening"] = not SETTINGS["listening"]

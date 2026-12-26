@@ -1,4 +1,5 @@
 """Shared paths, settings and the keys Friday already has in .env."""
+import os
 import ctypes
 import json
 import logging
@@ -40,7 +41,7 @@ class _Log(logging.handlers.RotatingFileHandler):
                 self.stream = self._open()
 
 
-_h = _Log(DATA / "desktop.log", maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)  # delay: the guard does not hold the file open unless it has something to say
+_h = _Log(DATA / os.environ.get("FRIDAY_LOG", "desktop.log"), maxBytes=500_000, backupCount=1, encoding="utf-8", delay=True)  # delay: the guard does not hold the file open unless it has something to say
 _h.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 log.addHandler(_h)
 

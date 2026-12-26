@@ -104,6 +104,9 @@ def plan(text):
     if m and not re.search(r"^(it|this|that|these|those|here|there|with|the (one|ones|first|second|third|next|last|other|same))\b|\b(game|chess|cards|movie|film|episode|netflix|prime|tab|screen|role|hard|around|along|reminder|voice)\b", m[1]) \
             and not re.search(r" (and|then|after|but) (?=(open|send|then|tell|search|write|turn|set|pause|close|click|message|remind)\b)", m[1]):
         return "", lambda: music.play(m[1], said=text)
+    m = re.fullmatch(r"(?:no )?(?:the |my |it's |its )*playlist(?: is|'s)? (?:called|named) (.+)", t)
+    if m:  # "playlist is called Telugu and Hindi songs", said after "play my playlist"
+        return "", lambda: music.play(re.sub(r" playlist$", "", m[1]) + " playlist", said=text)
     m = re.fullmatch(r"(?:open|go to|pull up|show)(?: me)?(?: the| my)? (?:whatsapp )?chat (?:with|for) (.+?)(?: (?:on|in) whatsapp)?|(?:open|go to)(?: the| my)? whatsapp (?:chat )?(?:with|for) (.+)", t)
     if m:  # a ready-made routine: open WhatsApp, search the name, open the one chat (it never types or sends anything)
         who = (m[1] or m[2]).strip()

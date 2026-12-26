@@ -70,7 +70,7 @@ class Apps:
         app = hands.find_app(str(name))
         if not app:
             raise ValueError(f"There's no app called {name} on this PC.")
-        if NOT_HERE.search(app) or hands.PRIVATE.search(app):
+        if NOT_HERE.search(app) or hands.PRIVATE.search(app) or hands.privacy.match(app):
             raise hands.Blocked(f"I don't use {app} in the background. For websites use open_url")
         if not self.held:
             if not ONE.acquire(timeout=0.1):

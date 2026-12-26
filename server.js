@@ -3,12 +3,14 @@
 // No npm packages needed: run `node server.js`.
 import { createServer } from 'node:http';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createGate, createRemote, remoteRoute } from './remote.js';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, extname, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildIdeas, parseDo } from './ideas.js';
 import { createMemory } from './memory.js';
+import { createShared } from './shared.js';
 import { createPhone } from './phone.js';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
@@ -66,6 +68,14 @@ const MIME = {
 // Long-term memory (Supabase when its keys are set, so it survives Render redeploys). See memory.js.
 const mem = createMemory({ root: ROOT });
 console.log(`[memory] ${mem.enabled ? 'Supabase (persistent)' : 'local files + RAM'}`);
+
+// The one conversation: the same thread WhatsApp has always used, so its history is already in it. On the laptop it is reached through the online copy.
+const HERS = WA_ALLOWED[0] || MY_WA_NUMBER;
+const ONLINE = (process.env.FRIDAY_URL || '').replace(/\/$/, '');
+const shared = createShared({
+  mem, channel: `wa:${HERS}`, summarize: (...a) => summarizeTurns(...a),
+  online: !process.env.RENDER && PASSCODE && ONLINE.startsWith('https://') ? { url: ONLINE, passcode: PASSCODE, job: true } : null,
+});
 
 async function loadRules() {
   return (await mem.listFacts('rule').catch(() => [])).map((r) => ({ rule: r.fact, saved: String(r.created_at || '').slice(0, 10) }));
@@ -262,13 +272,14 @@ async function saveMemories(reply) {
   // Duplicates are skipped by the store, so the same fact is never saved twice.
   for (const rule of saved) await mem.addFact(rule, 'rule').catch((e) => console.error('[memory] rule', e.message));
   for (const fact of facts) await mem.addFact(fact, 'fact').catch((e) => console.error('[memory] fact', e.message));
+  shared.tell(facts);
   return { reply, saved: [...saved, ...facts] };
 }
 
 const DO_TAG = /\[\[DO:\s*([\s\S]+?)\]\]/g;
 
-async function chat({ messages = [], summary = '', fast = false, readOnly = false }) {
-  const turn = Symbol(); // a message prepared in this turn can only be sent in a later one
+async function chat({ messages = [], summary = '', fast = false, readOnly = false, place = 'orb' }) {
+  const turn = { place }; // a message prepared in this turn can only be sent in a later one, from the same place
   const history = messages
     // Empty turns (e.g. a voice note that failed to transcribe) make Gemini reject the whole request.
     .filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
@@ -648,6 +659,7 @@ async function runCommand(cmd, lastUser, turn) {
     }
     case 'send': {
       if (!pendingDraft || Date.now() - pendingDraft.at > 15 * 60e3) { pendingDraft = null; return 'NOT sent: nothing is prepared. Draft it first.'; }
+      if (pendingDraft.turn?.place !== turn?.place) return `NOT sent: that message was prepared in another chat, and a yes only counts where it was read back. Read it back here first. To: ${pendingDraft.to || pendingDraft.wa}. Message: ${pendingDraft.body.slice(0, 600)}`;
       // The yes must be in her own last message, not just in the model's head.
       if (pendingDraft.turn === turn || !YES.test(lastUser) || NOT_YET.test(lastUser)) return 'NOT sent: she has not clearly said yes yet. Ask her "send it?".';
       const d = pendingDraft; pendingDraft = null;
@@ -725,7 +737,7 @@ async function speak({ text = '' }) {
 async function status() {
   let brain = false;
   try { brain = (await fetch(`${FREELLM_URL}/v1/models`, { headers: { Authorization: `Bearer ${FREELLM_KEY}` }, signal: AbortSignal.timeout(2000) })).ok; } catch {}
-  return { brain, rules: (await loadRules()).length, passcode: Boolean(PASSCODE), tools: Boolean(COMPOSIO_KEY) };
+  return { brain, rules: (await loadRules()).length, passcode: Boolean(PASSCODE), tools: Boolean(COMPOSIO_KEY), memory: mem.enabled };
 }
 
 // ---- WhatsApp: Meta posts your messages here, Friday answers through the Cloud API ----
@@ -954,7 +966,7 @@ async function waReply(from, text) {
     try {
       const [history, summary] = await Promise.all([mem.recentMessages(channel, 7).catch(() => []), mem.getSummary(channel).catch(() => '')]);
       for (let attempt = 0; ; attempt++) { // a brain hiccup (Gemini 503 "high demand") usually clears in seconds: try again before telling her it broke
-        try { ({ reply } = await chat({ messages: [...history, { role: 'user', content: text }], summary })); break; }
+        try { ({ reply } = await chat({ messages: [...history, { role: 'user', content: text }], summary, place: 'whatsapp' })); break; }
         catch (e) { if (attempt >= 2) throw e; console.warn(`[whatsapp] brain failed (${String(e.message).slice(0, 120)}), retrying`); await new Promise((ok) => setTimeout(ok, 4000)); }
       }
     } catch (e) {
@@ -970,6 +982,26 @@ async function waReply(from, text) {
   await mem.addMessage(channel, 'assistant', reply).catch(() => {});
   await waFlushHeld(from);
   mem.maybeSummarize(channel, summarizeTurns).catch((e) => console.error('[memory] summary', e.message));
+}
+
+// The web page: the same conversation as WhatsApp and the orb. One turn at a time, together with WhatsApp's.
+async function sharedChat(text) {
+  text = String(text || '').trim().slice(0, 4000);
+  if (!text) return { reply: 'I got an empty message, Pookie.', saved: [] };
+  if (await shared.online()) {
+    try { return await shared.ask(text); }
+    catch (e) { if (!shared.neverArrived(e)) throw e; } // it may have been done already: never do it twice
+  }
+  const run = (waQueue.get(HERS) || Promise.resolve()).catch(() => {}).then(async () => {
+    const quick = await memoryCommand(text).catch((e) => { console.error('[memory]', e.message); return null; });
+    const channel = `wa:${HERS}`;
+    const [history, summary] = quick ? [] : await Promise.all([mem.recentMessages(channel, 7).catch(() => []), mem.getSummary(channel).catch(() => '')]);
+    const out = quick ? { reply: quick, saved: [] } : await chat({ messages: [...history, { role: 'user', content: text }], summary, place: 'web' });
+    await shared.add(text, out.reply).catch((e) => console.error('[shared] save', e.message));
+    return out;
+  });
+  waQueue.set(HERS, run.catch(() => {}));
+  return run;
 }
 
 async function waWebhook(req, res, url) {
@@ -1036,20 +1068,31 @@ async function plivoRoute(req, res, url) {
   res.end(out.body);
 }
 
+const remote = createRemote();
+const gate = createGate(PASSCODE);
+
 createServer(async (req, res) => {
   try {
     const pathOnly = new URL(req.url, 'http://x');
     if (pathOnly.pathname === '/webhook/whatsapp') return waWebhook(req, res, pathOnly);
     if (req.method === 'POST' && ['/plivo/answer', '/plivo/turn', '/plivo/hangup'].includes(pathOnly.pathname)) return plivoRoute(req, res, pathOnly); // guarded by a secret in the address, not the passcode
     if (!req.url.startsWith('/api/')) return serveStatic(req, res);
-    if (PASSCODE && req.headers['x-friday-passcode'] !== PASSCODE) return send(res, 401, { error: 'passcode needed' });
+    const pass = gate(req.headers['x-friday-passcode'], req.headers['cf-connecting-ip'] || req.socket.remoteAddress);
+    if (pass === 'wait') return send(res, 429, { error: 'Too many wrong passcodes. Try again in 15 minutes.' });
+    if (pass !== 'ok') return send(res, 401, { error: 'passcode needed' });
     if (req.method === 'GET' && req.url === '/api/status') return send(res, 200, await status());
     if (req.method === 'GET' && req.url === '/api/rules') return send(res, 200, await loadRules());
     if (req.method === 'GET' && req.url === '/api/ideas') { const o = await makeIdeas(); return send(res, 200, o ? { text: o.text } : { text: 'nothing new' }); }
-    if (req.method === 'POST' && req.url === '/api/chat') return send(res, 200, await chat(await readJson(req)));
+    if (req.method === 'POST' && req.url === '/api/chat') {
+      const { shared: one, place, ...body } = await readJson(req); // where it was asked is decided here, not by the caller
+      return send(res, 200, one ? await sharedChat(body.messages?.at(-1)?.content) : await chat(body));
+    }
     if (req.method === 'POST' && req.url === '/api/act') return fromThisLaptop(req) ? send(res, 200, { result: await act(await readJson(req)) }) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/due') return fromThisLaptop(req) ? send(res, 200, { due: await takeDue() }) : send(res, 404, { error: 'unknown route' });
     const fromOrb = req.headers['x-friday-job'] === '1' && !req.headers.origin;
+    if (req.method === 'POST' && req.url === '/api/memory/recent') return PASSCODE ? send(res, 200, await shared.recent(), { 'Cache-Control': 'no-store' }) : send(res, 404, { error: 'unknown route' });
+    if (req.method === 'POST' && req.url === '/api/memory/sync') return fromOrb && PASSCODE && mem.enabled ? send(res, 200, await shared.sync(await readJson(req))) : send(res, 404, { error: 'unknown route' });
+    if (req.url.startsWith('/api/remote/')) return await remoteRoute(remote, req, res, send, { passcode: PASSCODE, fromOrb });
     if (req.method === 'POST' && req.url === '/api/phone/status') return fromOrb ? send(res, 200, { ready: phone.ready(), today: await phone.usedToday() }) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/phone/call') return fromOrb ? send(res, 200, await phone.startCall(await readJson(req))) : send(res, 404, { error: 'unknown route' });
     if (req.method === 'POST' && req.url === '/api/phone/take') return fromOrb ? send(res, 200, { calls: await phone.take() }) : send(res, 404, { error: 'unknown route' });

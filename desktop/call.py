@@ -87,7 +87,7 @@ class Call:
         except Exception as e:  # noqa: BLE001
             return f"I couldn't pick up the call: {str(e)[:100]}"
         try:
-            self.sleep(1.0)
+            self.sleep(0.4)
             self.say(GREETING_IN)
             self._talk("take a message for Pookie", started)
         finally:
@@ -123,7 +123,7 @@ class Call:
                 elif speech:
                     frames.append(c)
             now = self.clock()
-            if speech and now - voiced_at > 0.7:
+            if speech and now - voiced_at > 0.55:
                 audio = np.concatenate(frames).astype(np.float32) / 32768.0
                 speech, frames, last = False, [], now
                 if len(audio) > 0.4 * SR:

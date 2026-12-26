@@ -145,7 +145,8 @@ def fix_people(text, people=None):
 
 def fix_names(text, names=None):
     """"Zenit Club" -> "Zenith Club", "dash cam" -> "dashcam", "Anabell" -> "Anabel": only near misses of names Pookie really uses."""
-    for wrong, right in ALIASES + _heard_as():
+    import words as learned
+    for wrong, right in ALIASES + _heard_as() + [(re.escape(a).replace(r"\ ", " "), b) for a, b in learned.pairs()]:
         text = re.sub(rf"\b{wrong}\b", right, text, flags=re.I)
     words = text.split()
     for name in names or _names():

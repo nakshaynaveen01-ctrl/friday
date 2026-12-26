@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const history = [];
+const history = []; // only for a server that doesn't keep the shared conversation yet
 let passcode = localStorage.getItem('friday-passcode') || '';
 let lang = localStorage.getItem('friday-lang') || 'en-IN';
 let audio = null;
@@ -69,8 +69,8 @@ async function ask(text) {
   history.push({ role: 'user', content: text });
   setState('Thinking…', 'thinking');
   try {
-    // Only the last few turns go to the model, to keep each request small.
-    const { reply, saved } = await (await api('/api/chat', { messages: history.slice(-6) })).json();
+    // The server adds the conversation so far: the same one as the orb's and WhatsApp's.
+    const { reply, saved } = await (await api('/api/chat', { shared: true, messages: history.slice(-6) })).json();
     history.push({ role: 'assistant', content: reply });
     add('friday', reply, saved.length ? 'Saved to memory: ' + saved.join('; ') : '');
     await say(reply);
@@ -251,5 +251,9 @@ showLang();
 if ('speechSynthesis' in window) speechSynthesis.getVoices(); // starts loading the voice list
 setWake(wakeOn && Boolean(SR));
 refreshStatus();
+// What was said last, on any device.
+api('/api/memory/recent', {}).then((r) => r.json()).then(({ messages }) => {
+  if (!document.querySelector('.msg')) for (const m of messages) add(m.role === 'user' ? 'you' : 'friday', m.content);
+}).catch(() => {});
 setInterval(refreshStatus, 30000);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

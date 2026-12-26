@@ -22,6 +22,9 @@ def cooldown(err, retry_after=None, body=""):
         except (TypeError, ValueError):
             pass
     m = re.search(r"retry[^0-9]{0,20}(\d{1,3})\s*(?:s|sec)", body or "", re.I)
+    at = re.search(r'"retryAtMs":\s*(\d{13})', body or "")
+    if err == "429" and at:  # the gateway says when; asked again after a minute anyway, it costs it nothing
+        return min(max(int(at[1]) / 1000 - time.time(), 3.0), 60.0)
     if err == "429":
         return float(m.group(1)) if m else (30.0 if "exhausted" in (body or "").lower() else 20.0)
     if err in ("502", "503", "504", "529"):
@@ -32,8 +35,8 @@ def cooldown(err, retry_after=None, body=""):
         return float(REMOTE_DOWN)
     if err == "413":
         return 120.0
-    if err in ("400", "422"):
-        return 60.0
+    if err in ("400", "422"):  # this one request was wrong, not the model
+        return 5.0
     if err in ("401", "403"):
         return 300.0
     return 60.0
@@ -48,7 +51,7 @@ PC = re.compile(r"\b(open|launch|click|press|type|scroll|close|switch|go to|sear
 QUESTION = re.compile(r"^\W*(what|who|when|where|why|how|is|are|can you tell|do you|does|tell me|explain|define|meaning of)\b", re.I)
 
 # which tools each kind of request gets (always: see, ask_friday, start_job, learn, tell_claude so nothing is ever stuck)
-ALWAYS = {"see", "ask_friday", "start_job", "learn", "tell_claude", "copy_text"}
+ALWAYS = {"see", "ask_friday", "schedule", "start_job", "learn", "tell_claude", "copy_text"}
 GROUPS = {
     "music": ALWAYS | {"play", "press_keys", "open_app", "switch_window", "click"},
     "messaging": ALWAYS | {"open_app", "click", "type_text", "press_keys", "switch_window", "call_whatsapp", "send_whatsapp", "show_page", "look"},
@@ -94,14 +97,20 @@ def _size(m):
 
 def fit(messages, limit=16000, tool_cap=1500):
     """Under `limit` characters: long tool results are cut to `tool_cap`, then the oldest history goes first. The system prompt and the newest message stay;
-    a tool result always stays with the assistant message that asked for it (or both go)."""
+    a tool result always stays with the assistant message that asked for it (or both go), and the request being worked on is never dropped (it was: she forgot halfway what was asked)."""
     msgs = [dict(m) for m in messages]
     for m in msgs:
         if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > tool_cap:
             m["content"] = m["content"][:tool_cap] + " …(cut)"
     total = sum(_size(m) for m in msgs)
     i = 1 if msgs and msgs[0].get("role") == "system" else 0
+    asked = [k for k, m in enumerate(msgs) if m.get("role") == "user"]
+    pin = next((k for k in reversed(asked) if "[Active window:" in str(msgs[k].get("content"))), None)
+    pin = msgs[pin] if pin is not None else None
     while total > limit and len(msgs) - i > 2:
+        if msgs[i] is pin:  # what comes after it goes, oldest first
+            i += 1
+            continue
         gone = msgs.pop(i)
         total -= _size(gone)
         if gone.get("role") == "assistant" and gone.get("tool_calls"):

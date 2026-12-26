@@ -214,3 +214,63 @@ Pookie: "It doesn't send WhatsApp messages. It just says on it, on it, on it."
 - **Refused:** messages that contain codes, passwords, card details (checked before asking). Names are corrected to her contacts' spelling.
 - **Found by looking at the real WhatsApp window (why "she types the name and stops"):** (1) Ctrl+F is "find in this chat", not the chat search; (2) the search box has no name once it has text; (3) WhatsApp ignores a value set quietly through Windows, so the search never ran: she now types real keystrokes into it; (4) result rows are named "<name> <time> <last message>", so they are matched by the start of the name; (5) the quiet press is ignored by chat rows, so she tries quiet, then a window click, then the real mouse, checking each time that the right chat opened; (6) a chat-list filter (such as Unread) hides every other chat, so she presses "All" first; (7) the task could stay locked on another window, so she now switches to the WhatsApp window and brings it to the front before typing. She never types in a chat unless its message box says "Type a message to <that name>", and leaves any half-written draft alone.
 - **Tested with fakes** (parsing, order, the yes, each press way, wrong chat, no row, draft, codes refused). **Live (21 Dec, 9:02 pm):** the whole routine ran on the real WhatsApp, on Pookie's own "Message yourself" chat only: All filter, search, row press, chat check, typing, Send, and the message was seen in the chat. Nobody else was messaged. Also fixed: WhatsApp's inner parts are not reported under the mouse pointer, so the 'is it still under the pointer' name check is skipped for such apps (the window-ownership check still guards every click).
+
+## WhatsApp sending that works in real use, and a dead brain revived (22 Dec 2026)
+- **Pookie's real message at 14:29 failed after the yes (`NeedsYes`).** A chat row's name also holds the last message, and the safety check read that text: "send" or "call" in it asked for a second yes nobody handled, "pay" or "delete" blocked it. The row is now judged by the contact's name (`press_where(label=)`). Real buttons are judged as before. Reproduced live (old code stops, new code opens the chat).
+- **17 s to open a chat, now 3.6 s:** `settle` counted WhatsApp's thousands of elements, 2.5 s each time. `whatsapp.py` now looks for the exact thing it waits for; `settle` is a short fixed wait in such heavy apps.
+- **The screen is hers alone while sending:** another request waits instead of clicking in between. "Stop" before Send stops it.
+- **"Sent" is stricter:** the message must be in the chat and gone from the box. The log now says which stage failed and why.
+- **gemini-3.5-flash-lite had never worked** (400: Google refuses effort "minimal"). Gemini models now use "low"; this slow one (6 to 12 s) moved to the end of the list.
+- **Tests write to `test.log`,** so `desktop.log` holds only real use. `agent.py` split: prompts, tools and patterns are in `agent_defs.py`, nothing reworded.
+- **Not done:** no message was sent in this round (opening the chat was tested live on Pookie's own chat; typing and Send were last proven live on 21 Dec, the new "gone from the box" check only with fakes). "Ask Claude" fails because Claude Code is signed out on this PC: only Pookie can sign in.
+
+## Clearer yes, changing a message, learned words, and the laptop from the phone (22 Dec 2026)
+- **Questions:** the clock for an answer starts when Friday stops talking (a long message used to eat the 20 s). No answer: asked once more. Silence is never a yes, and the log tells "no" from "no answer".
+- **Changing a message while it is read back:** "change it to ...", "add ...", "no, the other Rahul", "send it to Priya instead". Every change is read back and needs its own yes; codes and passwords are refused in changes too.
+- **Two people with the same name:** she asks which one, from her contacts or from what WhatsApp shows (`whatsapp.Several`), then reads the full name back.
+- **Learned words** (`desktop/words.py`, kept in `memory/desktop/words.txt`): "no, I said Stick Season" fixes the last request, does it, and remembers. "When I say X I mean Y", "show the words you learned", "forget the word X", "forget that". Nothing can be learned that touches yes, no, stop, send, pay or delete, and everyday words are never replaced.
+- **Laptop page** (`remote.js`, `public/laptop.html`, `desktop/remote.py`): type a command, see her replies, Yes/No, Stop, Lock, See screen. The laptop only calls out, no port is opened. Behind the passcode; ten wrong tries block an address for 15 minutes; off entirely if no passcode is set. A yes counts only for the exact question on the phone. Commands older than 45 s never run. Pictures are taken only when asked, kept in memory for a minute, never saved. After a phone command she answers there, not out loud. Switch: right-click the orb, "Turn phone access off" (this also stops "pc:" texts).
+- **Can't do from the phone, on purpose:** unlock the laptop, wake it from sleep, type passwords, pay or delete.
+- **Tested:** `test_call.py`, `test_remote.mjs`, `test_phone.mjs`; the page in a phone-sized browser against the real laptop code on this PC. **Not tested:** the online copy (it needs a push first), a real phone, and the new voice phrases with a real microphone.
+
+## A proper assistant: whole tasks, routines, faster (22 Dec 2026)
+Models for this: OpenAI's Skydive (acts fast while you talk) and Open Worker (Andrew Ng; an assistant that keeps going through the day), from Pookie's saved reels. Nothing was installed; only the ideas were used.
+- **Forgot the request halfway:** `brain.fit` dropped the oldest messages to stay under the size limit, and with a 14k instruction text that was the request itself (Google then answered 400). The request is now pinned.
+- **22,000 characters per step, now about 9,000:** a short `DO_PROMPT` for doing things (the full one is kept for writing), and tools that would be refused anyway aren't offered. The free models ran out after one or two steps before.
+- **Right window:** "open WhatsApp" picked any window with that word in its title (once the Claude window, which Friday won't touch). The app itself now comes first.
+- **Every part is done:** "check my mail and open Notepad" used to stop after the mail. Several things are listed, each done, and checked once against what really happened. Four misses: one other route. All models resting: waits instead of dropping the task. Time or steps run out: says how far it got.
+- **Routines** (`schedule.py`, `memory/desktop/schedule.json`): reminders and things to do later or repeatedly, understood without a model; list, move, cancel, snooze; survives restarts and tells what was missed. Harder phrases go through the `schedule` tool, only with Pookie's own words. A routine brings no yes: sending still asks when the time comes.
+- **"Brief me" / "what's on the agenda":** today's reminders, calendar and important mail.
+- **Typing:** one letter at a time and read back; fast keys came out as "hello yyyyyyyyyy" in a long note. WhatsApp always gets real keys.
+- **Quicker:** no separate model call to sort a request (1 to 1.5 s), Spotify's screen is read the light way, calls answer 0.15 s sooner after somebody stops talking.
+- **No Claude (signed out):** a free model does the work and says so.
+- **Tested live with real models:** open WhatsApp 1.8 s, calculator 48 x 19 pressed for real 4.9 s, calendar and Notepad 10.9 s, two reminders in one sentence. **Not tested:** a real WhatsApp call, a routine firing with the voice, the phone page online.
+
+## Selected text to WhatsApp, and naming a playlist (23 Dec 2026)
+
+- **"Send the selected text to my WhatsApp"** (or "to Reyaansh", or "send what I copied to ..."): Friday takes the text, reads it back (a long one: how many words, how it starts and ends) and sends it only after a yes. "My WhatsApp" is Pookie's own "(You)" chat, found by its row and remembered in `memory/desktop/my-chat.txt` (this laptop only).
+- Windows she stays out of (Claude, terminals, passwords, banks) stay blocked. She says to press Ctrl+C and use "send what I copied". Text over 3000 characters is refused, never cut in half.
+- **"Playlist is called X"** plays it. On 22 Dec it started a 154-second web research job. A quick command said while she is busy now waits its turn and never becomes a job.
+- **One message question at a time.** On 23 Dec the model asked to send twice for one request, so two yes/no questions were open together. Repeats are dropped now, and a second message waits for the first.
+- **Tested:** all desktop, phone and remote tests, with three new ones; the "(You)" chat was found in the real WhatsApp.
+- **Not tested:** reading a selection from a real window, a real send, the phrases by voice.
+
+## A second look before "done", and apps she never looks at (26 Dec 2026)
+
+Two ideas taken from NVIDIA's NOCA project (only the ideas: none of its code is used or installed).
+- **A check before "done".** After work with clicks or typing, a second question to a free model compares what was asked, the steps really carried out and the screen. Not finished: she goes back and does what is missing. Still not clear after that: she says she isn't sure. It is skipped for one-step commands, for on/off buttons (pressing Like twice undoes it), for private windows, and when no model answers within 6 seconds. It costs one or two short extra model calls per such task.
+- **"Never look at my WhatsApp"**, "stay out of Photos", "you can look at WhatsApp again", "which apps don't you look at". A hidden app is never read, clicked or typed in, and is black in the screen picture sent to the phone. Hiding WhatsApp also stops messages and calls there, and she says so.
+- **Hidden from the start:** Proton Mail and Phone Link (it shows text messages, so sign-in codes too). **Proton Pass was not on the always-blocked list; now it is** (by its program and its title), and no voice command takes it off.
+- **Measured:** real free models, made-up screens: 21 of 22 right, mostly 0.3 to 0.6 s, at most 1.5 s. The one miss was a Like button, which is why on/off buttons are skipped.
+- An app name she doesn't know is said out loud ("nothing is hidden"), never quietly accepted.
+- **Tested:** all desktop, phone and remote tests, with two new ones, and the blacked-out picture on a real window. **Not tested:** by voice, or on a real task.
+
+## One memory for every Friday, step 1 of 4 (26 Dec 2026)
+
+The orb, the web page and WhatsApp now share one conversation and one list of facts. It lives in the online copy's database, in WhatsApp's own thread. (The notes say its keys are set on Render; `/api/status` now says `memory: true` when they really are.) The laptop needs no database keys: it asks the online copy.
+- **The orb** (`desktop/shared.py`) writes each turn down on the laptop at once and sends it a moment later, or when the internet is back. It looks for news every 20 seconds. After a restart it still has the last few hours of talk. A longer story of earlier talks is used only when a request looks back ("what did I say on WhatsApp").
+- **The web page** shows the last lines from any device. Opened on the laptop, it uses the online chat too, and its own when that is out of reach.
+- **Facts:** what Pookie taught the orb is known on WhatsApp, and the other way round. "Forget ..." on one side forgets on the other. A lost notes file on the laptop never wipes the shared list.
+- **What stays on the laptop:** any turn with a password, code or key in it; long numbers are replaced by "[number]". Right-click the orb, "Stop sharing chats with my phone", turns sending off.
+- **Safety:** a yes only counts in the chat where a mail or message was read back (before this, the web page and WhatsApp shared one waiting mail). A shared fact or rule can't switch off asking first. Only the orb, with the passcode, can sync.
+- **Tested:** `test_shared.mjs` (13 checks: the real server with a stand-in database and brain), a new desktop test, and all the older tests. **Not tested:** the real database, a real WhatsApp message, the page on a phone. To go live: update the online copy, then restart both the server on the laptop (port 4321) and the orb. Until then the orb just keeps its own copy, and the web page works as before.

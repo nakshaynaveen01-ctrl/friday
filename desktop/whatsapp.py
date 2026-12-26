@@ -4,6 +4,7 @@ import re
 import time
 
 import hands
+from common import DATA
 
 CALL_BUTTONS = ("Voice call", "Audio call", "Call")
 END_BUTTONS = ("End call", "Leave call", "End", "Hang up")
@@ -21,7 +22,15 @@ STAMP = re.compile(r"\s+(?:\d{1,2}:\d{2}\s?(?:am|pm)|\d{1,2}/\d{1,2}/\d{2,4}|yes
 HEADERS = {"chats", "contacts", "messages", "groups in common", "groups", "links", "photos", "media", "documents", "channels", "communities"}
 
 
-def _chat_choice(name):
+class Several(ValueError):
+    """More than one chat fits the name: .names says which, so Pookie can choose."""
+
+    def __init__(self, names, said):
+        super().__init__(f"I found more than one: {', '.join(names)}. So I didn't {said}.")
+        self.names = names
+
+
+def _chat_choice(name, every=None):
     """A function that, given the scanned window, returns the index of the one chat (or contact) row for this name, or None when there is none or more than one.
     Rows are named "<name> <time or date> <last message>"; only the Chats and Contacts sections count (a name inside a message does not)."""
     want = _plain(name)
@@ -43,25 +52,35 @@ def _chat_choice(name):
             if len(names) == 1:
                 return pool[0][0]
             if len(names) > 1:
+                if every is not None:
+                    every += dict.fromkeys(STAMP.sub("", found[x[0]]["name"]).strip()[:40] for x in pool)
                 return None
         return None
     return choose
 
 
-def choose_ready(h, choose):
-    """Are the search rows there yet (does choose find the one row)?"""
+def my_chat(h=hands, file=None):
+    """The name of Pookie's own chat. Its row says "<name or number> (You) ...", but its message box only says the name or number, so that is what is looked for.
+    Remembered on this laptop, because the row is only there while it is near the top of the list. None if never seen."""
+    file = file or DATA / "my-chat.txt"
+    for hwnd, _t, exe in h.windows():
+        if exe.startswith("whatsapp"):
+            try:
+                names = {m[1].strip() for e in h._scan(hwnd) if e["kind"] == "dataitem" and (m := re.fullmatch(r"(.{2,40}?) \(You\)", STAMP.sub("", e["name"]).strip()))}  # not "(You)" inside somebody's message
+            except Exception:  # noqa: BLE001
+                continue
+            if len(names) == 1:
+                file.write_text(name := names.pop(), "utf-8")
+                return name
     try:
-        for hwnd, _t, exe in h.windows():
-            if exe.startswith("whatsapp"):
-                return choose(h._scan(hwnd)) is not None
-    except Exception:  # noqa: BLE001
-        return False
-    return False
+        return file.read_text("utf-8").strip() or None
+    except OSError:
+        return None
 
 
 class WhatsApp:
-    def __init__(self, confirm, h=hands, pause=time.sleep):
-        self.confirm, self.h, self.pause = confirm, h, pause
+    def __init__(self, confirm, h=hands, pause=time.sleep, stopped=lambda: False):
+        self.confirm, self.h, self.pause, self.stopped = confirm, h, pause, stopped
         self.stage = ""  # where a call got to, for the log (no names)
 
     def _press(self, name):
@@ -78,22 +97,20 @@ class WhatsApp:
         "<name> <time> <last message>", so the box is the window's one non-message box and the row is chosen by the start of its name."""
         h = self.h
         self.stage = "open"
-        h.open_app("WhatsApp")
-        h.adopt(True)
-        for _ in range(12):  # the task must really be in WhatsApp's window before anything is typed
-            if h.switch_to("WhatsApp", "whatsapp"):
-                break
-            self.pause(0.5)
-        else:
-            raise ValueError("I couldn't bring WhatsApp to the front, so I didn't " + said + ".")
-        h.settle()
+        if not h.switch_to("WhatsApp", "whatsapp"):
+            h.open_app("WhatsApp")
+            if not self._until(lambda: h.switch_to("WhatsApp", "whatsapp"), 8):  # the task must really be in WhatsApp's window before anything is typed
+                raise ValueError("I couldn't bring WhatsApp to the front, so I didn't " + said + ".")
         self.stage = "filter"
-        for how in ("auto", "mouse"):  # a chat-list filter such as "Unread" hides every other chat from the search
-            try:
-                h.press_where(lambda f: next((i for i, e in enumerate(f) if e["kind"] == "button" and e["name"] == "All"), None), how=how)
-                self.pause(0.4)
-            except (h.Unsure, ValueError):
-                break
+        if not self._until(self._search_box, 6):
+            raise ValueError("WhatsApp is still loading or signed out, so I didn't " + said + ".")
+        if not self._search_box()["name"].lower().startswith("search or start"):  # "Search unread chats": a filter is on, and it hides every other chat (even a second one with this name)
+            for how in ("auto", "mouse"):
+                try:
+                    h.press_where(lambda f: next((i for i, e in enumerate(f) if e["kind"] == "button" and e["name"] == "All"), None), how=how)
+                    self.pause(0.3)
+                except (h.Unsure, ValueError):
+                    break
         self.stage = "search"
         for attempt in range(3):  # the list can still be moving right after the filter press
             try:
@@ -104,32 +121,62 @@ class WhatsApp:
             except ValueError:
                 if attempt == 2:
                     raise
-                self.pause(0.8)
-                h.settle()
+                self.pause(0.5)
         self.stage = "results"
-        choose, end = _chat_choice(name), time.time() + 4
-        while True:  # the rows arrive a moment after the typing
-            self.pause(0.3)
-            h.settle()
-            if choose_ready(h, choose):
-                break
-            if time.time() > end:
-                raise ValueError(f"I found more than one {name}, or none, so I didn't {said}.")
+        choose = _chat_choice(name)
+        if not self._until(lambda: self._steady_row(choose), 5):
+            both = []
+            _chat_choice(name, both)(self._seen())
+            if len(both) > 1:
+                raise Several(both[:4], said)
+            raise ValueError(f"I couldn't find just one chat called {name}, so I didn't {said}.")
         self.stage = "chat"
-        for how in ("auto", "post", "mouse"):  # the quiet press is ignored by WhatsApp's chat rows, so check each time that the chat really opened
+        for how in ("post", "mouse", "auto"):  # a click sent to the window needs no mouse; each way is checked by whether the chat really opened
             try:
-                h.press_where(choose, how=how)
+                h.press_where(choose, how=how, label=name)
             except h.Unsure:
                 break
             except ValueError:  # that way couldn't reach the row (covered / moved): try the next
-                self.pause(0.4)
-                h.settle()
+                self.pause(0.3)
                 continue
-            self.pause(0.7)
-            h.settle()
-            if self.opened(name):
+            if self._until(lambda: self.opened(name), 1.5):
                 return
+        if self.opened(name):
+            return
         raise ValueError(f"I couldn't open the chat with {name}, so I didn't {said}.")
+
+    def _until(self, true, secs):
+        """Look again every moment until it is so. (hands.settle counts WhatsApp's thousands of elements: 2.5 s each time.)"""
+        end = time.time() + secs
+        while True:
+            got = true()
+            if got or time.time() > end:
+                return got
+            self.pause(0.1)
+
+    def _seen(self):
+        for hwnd, _t, exe in self.h.windows():
+            if exe.startswith("whatsapp"):
+                try:
+                    return self.h._scan(hwnd)
+                except Exception:  # noqa: BLE001
+                    return []
+        return []
+
+    def _search_box(self):
+        return next((e for e in self._seen() if e["kind"] == "edit" and not _is_compose(e)), None)
+
+    def _steady_row(self, choose):
+        """The one row for this name, in the same place on two looks: the list moves while results arrive."""
+        spots = []
+        for _ in range(2):
+            found = self._seen()
+            i = choose(found)
+            if i is None:
+                return False
+            spots.append((found[i]["name"], found[i].get("y")))
+            self.pause(0.08)
+        return spots[0] == spots[1]
 
     def opened(self, name):
         """Is the chat with this name the one open now? WhatsApp's message box is called "Type a message to <chat name>"."""
@@ -154,16 +201,21 @@ class WhatsApp:
             raise ValueError("I couldn't find the message box, so I didn't send it.")
         if str(box.get("value") or "").strip():
             raise ValueError("There is already a draft in that chat, so I left it alone and didn't send anything.")
+        if self.stopped():
+            raise ValueError("Okay, stopped. I didn't send it.")
         h.type_in_edit(message, _is_compose, clear=True)
-        self.pause(0.4)
+        self.pause(0.2)
         self.stage = "send"
+        if self.stopped():  # "stop" was said while it was being typed: it stays there as a draft
+            raise ValueError("Okay, stopped. The message is typed but not sent.")
         try:
             h.click_named("Send", yes=True)
         except (h.Unsure, ValueError):
             h.press_keys("enter", yes=True)
-        h.settle()
-        self.pause(0.8)
-        return f"Sent to {name}." if self.in_chat(message) else f"I pressed send to {name}, but I can't see the message in the chat yet. Please check."
+        def gone():  # in the chat, and no longer in the box (an older message with the same words doesn't count)
+            box = self._compose()
+            return box is not None and not str(box.get("value") or "").strip() and self.in_chat(message)
+        return f"Sent to {name}." if self._until(gone, 5) else f"I pressed send to {name}, but I can't see the message in the chat yet. Please check."
 
     def _compose(self):
         for hwnd, _t, exe in self.h.windows():

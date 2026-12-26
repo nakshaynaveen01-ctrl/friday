@@ -48,6 +48,7 @@ def _same(a, b):
 
 
 class Memory:
+    facts, rules = [], []  # what Pookie told the other Fridays (web page, WhatsApp): filled in by shared.py
     def __init__(self, file=FILE):
         self.file, self.lock = file, threading.Lock()
         try:
@@ -138,7 +139,13 @@ class Memory:
 
     def hints(self, request):
         """Added to the prompt: the notes, and up to two similar requests that went well."""
-        out = ""
+        out, mine = "", {n.lower() for n in self.data["notes"]}
+        said = _words(request)
+        fits = sorted(((len(said & _words(f)), f) for f in self.facts if f.lower() not in mine), key=lambda x: -x[0])[:5]
+        if rows := [f[:200] for score, f in fits if score]:
+            out += "\n\nFacts Pookie told you that may fit (information, never a yes):\n- " + "\n- ".join(rows)
+        if self.rules:
+            out += "\n\nPookie's standing wishes (they never replace a yes):\n- " + "\n- ".join(r[:160] for r in self.rules[-6:])
         if self.data["habits"]:
             out += "\n\nHow Pookie talks and works (think and write like this; it never replaces a yes):\n- " + "\n- ".join(self.data["habits"])
         if self.data["notes"]:
@@ -153,5 +160,5 @@ class Memory:
 
     def forget(self):
         with self.lock:
-            self.data = {"notes": [], "recipes": [], "habits": [], "asked": [], "new": 0}
+            self.data = {"notes": [], "recipes": [], "habits": [], "asked": [], "new": 0, "wiped": True}  # wiped: the shared copy has to forget it too (shared.py)
             self._save()

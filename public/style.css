@@ -67,3 +67,26 @@ button.small {
 #wake { min-width: 84px; }
 button.small.on { border-color: var(--gold); color: var(--gold); }
 body.waking #mic { animation: breathe 4.5s ease-in-out infinite; }
+
+/* the laptop page */
+a.brand { color: inherit; text-decoration: none; }
+a.to { color: var(--gold); text-decoration: none; }
+[hidden] { display: none !important; }
+.card { width: 100%; max-width: 640px; margin: 0 auto; background: var(--panel); border: 1px solid var(--gold); border-radius: 14px; padding: 14px; display: grid; gap: 12px; line-height: 1.5; }
+.card .row { flex-wrap: wrap; }
+.card button.small { flex: 1; min-height: 46px; }
+.card input { flex: 3; min-width: 0; background: var(--bg); border: 1px solid var(--line); color: var(--text); border-radius: 12px; padding: 12px 14px; font: inherit; font-size: 16px; }
+.hint { font-size: 13px; color: var(--danger); min-height: 18px; }
+.laptop button.small { min-height: 46px; }
+.laptop button.small:disabled { opacity: 0.5; }
+.laptop #text { font-size: 16px; }
+.laptop .msg { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tools button { flex: 1; padding: 0 6px; }
+.laptop button:focus-visible, .laptop input:focus-visible, a:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.shut footer, .shut #log { display: none; }
+.shut #pass { margin-top: 20vh; }
+#qtext { max-height: 30vh; overflow-y: auto; }
+dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; padding: 12px; border: 0; background: var(--bg); color: var(--text); }
+dialog .pic { overflow: auto; height: calc(100dvh - 86px); margin-top: 12px; }
+dialog img { width: 100%; display: block; }
+dialog img.big { width: 1400px; max-width: none; }
